@@ -1,0 +1,15 @@
+# Blood build artifacts & cache
+.blood/
+target/
+switchyard
+*.wasm
+*.o
+*.so
+*.dylib
+*.a
+
+# Python / OS / temp
+__pycache__/
+*.pyc
+.DS_Store
+*.log

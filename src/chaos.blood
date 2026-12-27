@@ -1,0 +1,148 @@
+namespace switchyard
+
+/// Deterministic xorshift64* PRNG (no heap allocations, reproducible via --seed).
+@derive(Copy)
+pub struct Rng {
+    state: u64,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = if seed == 0 { 11400714819323198485 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    x * 2685821657736338717
+}
+
+pub fn Rng.next_pct(mut r: Rng) -> u64 {
+    r.next_u64() % 100
+}
+
+@derive(Copy, Eq)
+pub enum Track {
+    Normal,
+    Latency,
+    Slow,
+    Drop,
+    Reset,
+}
+
+pub fn Track.name(t: Track) -> str {
+    match t {
+        .Normal => "normal",
+        .Latency => "latency",
+        .Slow => "slow",
+        .Drop => "drop",
+        .Reset => "reset",
+    }
+}
+
+@derive(Copy)
+pub struct RoutePlan {
+    pub track: Track,
+    pub delay_ms: u64,
+    pub slow_bps: u64,
+}
+
+/// Decides which switchyard track a single incoming connection takes.
+/// Precedence: Reset -> Drop -> Slow -> Latency -> Normal.
+/// Note: when Slow is active and Latency > 0, the initial hold delay still applies.
+pub fn plan_route(mut rng: Rng, cfg: ChaosConfig) -> RoutePlan {
+    let roll = rng.next_pct()
+    if cfg.reset_pct > 0 && roll < cfg.reset_pct {
+        return RoutePlan { track: .Reset, delay_ms: 0, slow_bps: 0 }
+    }
+    let drop_end = cfg.reset_pct + cfg.drop_pct
+    if cfg.drop_pct > 0 && roll < drop_end {
+        return RoutePlan { track: .Drop, delay_ms: 0, slow_bps: 0 }
+    }
+    let delay = compute_delay_ms(mut rng, cfg.latency_ms, cfg.jitter_ms)
+    if cfg.slow_bps > 0 {
+        return RoutePlan { track: .Slow, delay_ms: delay, slow_bps: cfg.slow_bps }
+    }
+    if delay > 0 {
+        return RoutePlan { track: .Latency, delay_ms: delay, slow_bps: 0 }
+    }
+    RoutePlan { track: .Normal, delay_ms: 0, slow_bps: 0 }
+}
+
+pub fn compute_delay_ms(mut rng: Rng, base_ms: u64, jitter_ms: u64) -> u64 {
+    if jitter_ms == 0 {
+        return base_ms
+    }
+    let span = jitter_ms * 2 + 1
+    let offset = rng.next_u64() % span
+    if base_ms + offset >= jitter_ms {
+        base_ms + offset - jitter_ms
+    } else {
+        0
+    }
+}
+
+/// Computes maximum bytes allowed to send given elapsed nanoseconds and target bytes/sec.
+/// Always allows at least 1 byte once enough time passes so slow drips make forward progress.
+pub fn slow_budget_bytes(elapsed_ns: u64, already_sent: u64, slow_bps: u64) -> u64 {
+    if slow_bps == 0 {
+        return 65536
+    }
+    // Avoid overflow: split seconds and remainder nanoseconds.
+    let secs = elapsed_ns / 1000000000
+    let rem_ns = elapsed_ns % 1000000000
+    let allowed = secs * slow_bps + (rem_ns * slow_bps) / 1000000000
+    // Start with an initial 1-byte/16-byte allowance after >=1 tick? Give 1 byte at t=0.
+    let target = allowed + 1
+    if target <= already_sent {
+        0
+    } else {
+        let diff = target - already_sent
+        if diff > 1024 { 1024 } else { diff }
+    }
+}
+
+test "plan_route respects reset drop latency slow and normal" {
+    let r = Rng.new(12345)
+    let p_norm = plan_route(mut r, ChaosConfig {})
+    assert p_norm.track == .Normal
+    assert p_norm.delay_ms == 0
+
+    let p_rst = plan_route(mut r, ChaosConfig { reset_pct: 100 })
+    assert p_rst.track == .Reset
+
+    let p_drp = plan_route(mut r, ChaosConfig { drop_pct: 100 })
+    assert p_drp.track == .Drop
+
+    let p_lat = plan_route(mut r, ChaosConfig { latency_ms: 400 })
+    assert p_lat.track == .Latency
+    assert p_lat.delay_ms == 400
+
+    let p_slow = plan_route(mut r, ChaosConfig { slow_bps: 200, latency_ms: 50 })
+    assert p_slow.track == .Slow
+    assert p_slow.slow_bps == 200
+    assert p_slow.delay_ms == 50
+}
+
+test "compute_delay_ms stays within jitter bounds" {
+    let r = Rng.new(77)
+    for _ in 0..50 {
+        let d = compute_delay_ms(mut r, 200, 50)
+        assert d >= 150 && d <= 250
+    }
+    for _ in 0..50 {
+        let d = compute_delay_ms(mut r, 20, 50)
+        assert d <= 70
+    }
+}
+
+test "slow_budget_bytes paces linearly without overflow" {
+    assert slow_budget_bytes(0, 0, 100) == 1
+    assert slow_budget_bytes(500000000, 1, 100) == 50
+    assert slow_budget_bytes(1000000000, 51, 100) == 50
+    assert slow_budget_bytes(100000000, 200, 100) == 0
+}

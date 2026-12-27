@@ -1,0 +1,1267 @@
+namespace switchyard
+
+const LISTENER_PROXY_TOK: u64 = 9223372036854775808
+const LISTENER_UI_TOK: u64 = 9223372036854775809
+const SOL_SOCKET: i32 = 1
+const SO_LINGER: i32 = 13
+const SIGPIPE: i32 = 13
+const SIG_IGN: u64 = 1
+
+const DROP_DRAIN_CAP: u64 = 16384
+const SSE_MAX_OUTBOX: u64 = 262144
+const MAX_HOLD_NS: u64 = 15000000000
+const IDLE_TIMEOUT_NS: u64 = 30000000000
+const STATS_INTERVAL_NS: u64 = 500000000
+const RAW_TCP_SNIFF_NS: u64 = 150000000
+
+@repr(C) @derive(Copy)
+pub struct Linger {
+    l_onoff: i32,
+    l_linger: i32,
+}
+
+extern service SockFfi {
+    fn set_linger(fd: i32, level: i32, name: i32, value: Linger, len: u32) -> i32 = "setsockopt";
+    fn set_signal(sig: i32, handler: u64) -> u64 = "signal";
+}
+
+pub enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+pub fn step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+/// Sends an immediate kernel TCP RST via SO_LINGER { l_onoff: 1, l_linger: 0 } + close().
+pub fn reset_fd(fd: i32) needs { std.sys.Net, SockFfi } {
+    if fd < 0 { return }
+    let l = Linger { l_onoff: 1, l_linger: 0 }
+    let _ = SockFfi.set_linger(fd, SOL_SOCKET, SO_LINGER, l, 8)
+    close_fd(fd)
+}
+
+pub fn shutdown_write_fd(fd: i32) needs { std.sys.Net } {
+    if fd < 0 { return }
+    let f = std.os.from_raw(fd)
+    std.sys.Net.shutdown_write(f) ?? ()
+    let _ = std.os.into_raw(move f)
+}
+
+pub fn read_some(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+pub fn write_slice_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: IoStep = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+pub fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let tok = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, tok, interest)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, tok, interest)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+        },
+    }
+}
+
+pub fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+@derive(Copy, Eq)
+pub enum ConnRole {
+    ProxyClient,
+    ProxyUpstream,
+    UiHttp,
+    UiSse,
+}
+
+@derive(Copy, Eq)
+pub enum ClientPhase {
+    AwaitHead,
+    PausedQueue,
+    DropDrain,
+    Forwarding,
+}
+
+pub struct Conn {
+    pub role: ConnRole,
+    pub req_id: u64,
+    pub peer: i32,
+    pub connecting: bool,
+    pub phase: ClientPhase,
+    pub track: Track,
+    pub method: str,
+    pub path: str,
+    pub status: u16,
+    pub delay_ms: u64,
+    pub slow_bps: u64,
+    pub created_ns: u64,
+    pub last_active_ns: u64,
+    pub release_ns: u64,
+    pub slow_start_ns: u64,
+    pub slow_sent: u64,
+    pub delay_armed: bool,
+    pub delay_emitted: bool,
+    pub status_emitted: bool,
+    pub drained_bytes: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub closed_in: bool,
+    pub inbox: std.bytes.Bytes,
+    pub outbox: std.bytes.Bytes,
+    pub want_close: bool,
+}
+
+pub fn Conn.new(role: ConnRole, req_id: u64, peer: i32, now_ns: u64) -> Conn {
+    Conn {
+        role: role,
+        req_id: req_id,
+        peer: peer,
+        connecting: false,
+        phase: .AwaitHead,
+        track: .Normal,
+        method: "TCP",
+        path: "stream",
+        status: 0,
+        delay_ms: 0,
+        slow_bps: 0,
+        created_ns: now_ns,
+        last_active_ns: now_ns,
+        release_ns: now_ns,
+        slow_start_ns: now_ns,
+        slow_sent: 0,
+        delay_armed: false,
+        delay_emitted: false,
+        status_emitted: false,
+        drained_bytes: 0,
+        rx_bytes: 0,
+        tx_bytes: 0,
+        closed_in: false,
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        want_close: false,
+    }
+}
+
+pub struct Stats {
+    pub total: u64,
+    pub ok: u64,
+    pub delayed: u64,
+    pub slowed: u64,
+    pub dropped: u64,
+    pub reset: u64,
+    pub errors: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+pub fn Stats.new() -> Stats {
+    Stats { total: 0, ok: 0, delayed: 0, slowed: 0, dropped: 0, reset: 0, errors: 0, bytes_in: 0, bytes_out: 0 }
+}
+
+pub struct ProxyState {
+    pub cfg: AppConfig,
+    pub rng: Rng,
+    pub stats: Stats,
+    pub conns: Map<i32, Conn>,
+    pub sse_fds: Vec<i32>,
+    pub next_id: u64,
+    pub start_ns: u64,
+    pub last_stats_ns: u64,
+    pub ui_html_cache: str,
+}
+
+pub fn uptime_ms(s: ProxyState, now_ns: u64) -> u64 {
+    if now_ns > s.start_ns { (now_ns - s.start_ns) / 1000000 } else { 0 }
+}
+
+pub fn count_active_requests(s: ProxyState) -> u64 {
+    let n: u64 = 0
+    let keys = s.conns.keys_view()
+    for i in 0..keys.len() {
+        if s.conns.get_view(keys[i]) is .Some(c) {
+            if c.role == .ProxyClient {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+pub fn count_queued_requests(s: ProxyState) -> u64 {
+    let n: u64 = 0
+    let keys = s.conns.keys_view()
+    for i in 0..keys.len() {
+        if s.conns.get_view(keys[i]) is .Some(c) {
+            if c.role == .ProxyClient && c.phase == .PausedQueue {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+pub fn write_state_json(s: ProxyState, now_ns: u64, mut out: std.bytes.Bytes) {
+    out.push_str("{\"mode\":\"live\",\"listen\":\"")
+    push_json_escaped(mut out, s.cfg.listen.text())
+    out.push_str("\",\"upstream\":\"")
+    push_json_escaped(mut out, s.cfg.upstream.text())
+    out.push_str("\",\"uptime_ms\":")
+    out.push_u64(uptime_ms(s, now_ns))
+    out.push_str(",\"active\":")
+    out.push_u64(count_active_requests(s))
+    out.push_str(",\"queued\":")
+    out.push_u64(count_queued_requests(s))
+    out.push_str(",\"sse_clients\":")
+    out.push_u64(s.sse_fds.len())
+    out.push_str(",\"config\":{\"latency_ms\":")
+    out.push_u64(s.cfg.chaos.latency_ms)
+    out.push_str(",\"jitter_ms\":")
+    out.push_u64(s.cfg.chaos.jitter_ms)
+    out.push_str(",\"drop_pct\":")
+    out.push_u64(s.cfg.chaos.drop_pct)
+    out.push_str(",\"reset_pct\":")
+    out.push_u64(s.cfg.chaos.reset_pct)
+    out.push_str(",\"slow_bps\":")
+    out.push_u64(s.cfg.chaos.slow_bps)
+    out.push_str(",\"paused\":")
+    out.push_str(if s.cfg.chaos.paused { "true" } else { "false" })
+    out.push_str("},\"stats\":{\"total\":")
+    out.push_u64(s.stats.total)
+    out.push_str(",\"ok\":")
+    out.push_u64(s.stats.ok)
+    out.push_str(",\"delayed\":")
+    out.push_u64(s.stats.delayed)
+    out.push_str(",\"slowed\":")
+    out.push_u64(s.stats.slowed)
+    out.push_str(",\"dropped\":")
+    out.push_u64(s.stats.dropped)
+    out.push_str(",\"reset\":")
+    out.push_u64(s.stats.reset)
+    out.push_str(",\"errors\":")
+    out.push_u64(s.stats.errors)
+    out.push_str(",\"bytes_in\":")
+    out.push_u64(s.stats.bytes_in)
+    out.push_str(",\"bytes_out\":")
+    out.push_u64(s.stats.bytes_out)
+    out.push_str("}}")
+}
+
+pub fn remove_sse_fd(mut s: ProxyState, fd: i32) {
+    let keep = Vec.with_capacity(s.sse_fds.len())
+    for i in 0..s.sse_fds.len() {
+        let cur = s.sse_fds[i]
+        if cur != fd {
+            keep.push(cur)
+        }
+    }
+    s.sse_fds = move keep
+}
+
+pub fn close_single_fd(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, rst: bool) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    remove_sse_fd(mut s, fd)
+    let _ = s.conns.remove(fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    if rst { reset_fd(fd) } else { close_fd(fd) }
+}
+
+pub fn close_pair(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, rst: bool) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    let peer = match s.conns.remove(fd) {
+        .Some(c) => c.peer,
+        .None => -1,
+    }
+    remove_sse_fd(mut s, fd)
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    if rst { reset_fd(fd) } else { close_fd(fd) }
+    if peer >= 0 {
+        let _ = s.conns.remove(peer)
+        remove_sse_fd(mut s, peer)
+        std.sys.Poll.deregister(mut poll, peer) ?? ()
+        if rst { reset_fd(peer) } else { close_fd(peer) }
+    }
+}
+
+/// Broadcasts an SSE event to all connected UI viewers (non-blocking, drops slow viewers).
+pub fn broadcast_sse(mut s: ProxyState, mut poll: std.sys.Poller, event_name: str, json_payload: [u8]) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    if s.sse_fds.len() == 0 { return }
+    let frame = std.bytes.Bytes.with_capacity(json_payload.len() + 32)
+    write_sse_frame(event_name, json_payload, mut frame)
+    let dead = Vec.new()
+    for i in 0..s.sse_fds.len() {
+        let fd = s.sse_fds[i]
+        if s.conns.remove(fd) is .Some(c) {
+            if c.outbox.len() + frame.len() > SSE_MAX_OUTBOX {
+                dead.push(fd)
+                s.conns.insert(fd, move c)
+            } else {
+                c.outbox.push_bytes(frame.view_of())
+                let sent: IoStep = loop (at: u64 = 0) {
+                    if at == c.outbox.len() { break .Moved(at) }
+                    match write_slice_some(fd, c.outbox, at) {
+                        .Moved(n) => continue(at + n),
+                        .Blocked => break .Moved(at),
+                        _ => break .Failed,
+                    }
+                }
+                match sent {
+                    .Moved(n) => {
+                        c.outbox.consume(n)
+                        let want = if c.outbox.len() > 0 {
+                            std.sys.Interest.of(.Readable).with(.Writable)
+                        } else {
+                            std.sys.Interest.of(.Readable)
+                        }
+                        if !watch(mut poll, fd, want) {
+                            dead.push(fd)
+                        }
+                    },
+                    _ => dead.push(fd),
+                }
+                s.conns.insert(fd, move c)
+            }
+        } else {
+            dead.push(fd)
+        }
+    }
+    for i in 0..dead.len() {
+        close_single_fd(mut s, mut poll, dead[i], false)
+    }
+}
+
+pub fn emit_train_event(
+    mut s: ProxyState,
+    mut poll: std.sys.Poller,
+    event_name: str,
+    id: u64,
+    method: str,
+    path: str,
+    track: Track,
+    status: u16,
+    delay_ms: u64,
+    slow_bps: u64,
+    total_ms: u64,
+    bytes: u64,
+    now_ns: u64,
+) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    if s.sse_fds.len() == 0 { return }
+    let j = std.bytes.Bytes.with_capacity(256)
+    j.push_str("{\"id\":")
+    j.push_u64(id)
+    j.push_str(",\"method\":\"")
+    push_json_escaped(mut j, method)
+    j.push_str("\",\"path\":\"")
+    push_json_escaped(mut j, path)
+    j.push_str("\",\"track\":\"")
+    j.push_str(track.name())
+    j.push_str("\",\"status\":")
+    j.push_u64(status.to_u64())
+    j.push_str(",\"delay_ms\":")
+    j.push_u64(delay_ms)
+    j.push_str(",\"slow_bps\":")
+    j.push_u64(slow_bps)
+    j.push_str(",\"total_ms\":")
+    j.push_u64(total_ms)
+    j.push_str(",\"bytes\":")
+    j.push_u64(bytes)
+    j.push_str(",\"ts_ms\":")
+    j.push_u64(uptime_ms(s, now_ns))
+    j.push_str("}")
+    broadcast_sse(mut s, mut poll, event_name, j.view_of())
+}
+
+pub fn emit_state_sse(mut s: ProxyState, mut poll: std.sys.Poller, event_name: str, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    if s.sse_fds.len() == 0 { return }
+    let j = std.bytes.Bytes.with_capacity(320)
+    write_state_json(s, now_ns, mut j)
+    broadcast_sse(mut s, mut poll, event_name, j.view_of())
+}
+
+/// Flushes outbound bytes on `fd`, enforcing per-request hold delay (`release_ns`)
+/// and optional byte pacing (`slow_bps`) for client responses.
+pub fn flush_conn(mut poll: std.sys.Poller, fd: i32, mut c: Conn, now_ns: u64) -> (bool, u64) needs { std.sys.Poll, std.sys.Net } {
+    if c.connecting {
+        let ok = watch(mut poll, fd, std.sys.Interest.of(.Writable))
+        return (ok, 0)
+    }
+    let moved_total: u64 = 0
+    let ready_to_send = c.outbox.len() > 0 && now_ns >= c.release_ns
+    if ready_to_send {
+        if c.role == .ProxyClient && c.slow_bps > 0 {
+            if !c.delay_armed {
+                c.slow_start_ns = now_ns
+                c.delay_armed = true
+            }
+            let elapsed = if now_ns > c.slow_start_ns { now_ns - c.slow_start_ns } else { 0 }
+            let budget = slow_budget_bytes(elapsed, c.slow_sent, c.slow_bps)
+            if budget > 0 {
+                let want_n = if c.outbox.len() < budget { c.outbox.len() } else { budget }
+                let tmp = std.bytes.Bytes.with_capacity(want_n)
+                tmp.push_bytes(c.outbox.view_range(0, want_n))
+                match write_slice_some(fd, tmp, 0) {
+                    .Moved(n) => {
+                        c.outbox.consume(n)
+                        c.slow_sent += n
+                        c.tx_bytes += n
+                        moved_total += n
+                    },
+                    .Blocked => (),
+                    _ => return (false, moved_total),
+                }
+            }
+        } else {
+            let sent: IoStep = loop (at: u64 = 0) {
+                if at == c.outbox.len() { break .Moved(at) }
+                match write_slice_some(fd, c.outbox, at) {
+                    .Moved(n) => continue(at + n),
+                    .Blocked => break .Moved(at),
+                    _ => break .Failed,
+                }
+            }
+            match sent {
+                .Moved(n) => {
+                    c.outbox.consume(n)
+                    c.tx_bytes += n
+                    moved_total += n
+                },
+                _ => return (false, moved_total),
+            }
+        }
+    }
+    if c.want_close && c.outbox.len() == 0 {
+        return (false, moved_total)
+    }
+    // Only register Writable when we are actually allowed to write right now;
+    // delayed/throttled connections are woken by the poll timer instead of busy-spinning.
+    let can_write_now = if c.outbox.len() == 0 || now_ns < c.release_ns {
+        false
+    } else if c.role == .ProxyClient && c.slow_bps > 0 {
+        let elapsed = if now_ns > c.slow_start_ns { now_ns - c.slow_start_ns } else { 0 }
+        slow_budget_bytes(elapsed, c.slow_sent, c.slow_bps) > 0
+    } else {
+        true
+    }
+    let want = if can_write_now {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok = watch(mut poll, fd, want)
+    (ok, moved_total)
+}
+
+pub fn connect_and_pair(mut s: ProxyState, mut poll: std.sys.Poller, cfd: i32, move c: Conn, head_len: u64, is_http: bool, now_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    let plan = plan_route(mut s.rng, s.cfg.chaos)
+    c.track = plan.track
+    c.delay_ms = plan.delay_ms
+    c.slow_bps = plan.slow_bps
+
+    emit_train_event(mut s, mut poll, "route", c.req_id, c.method, c.path, c.track, 0, c.delay_ms, c.slow_bps, 0, c.inbox.len(), now_ns)
+
+    if plan.track == .Reset {
+        s.stats.reset += 1
+        let elapsed_ms = if now_ns > c.created_ns { (now_ns - c.created_ns) / 1000000 } else { 0 }
+        emit_train_event(mut s, mut poll, "reset", c.req_id, c.method, c.path, .Reset, 0, 0, 0, elapsed_ms, c.rx_bytes, now_ns)
+        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+        reset_fd(cfd)
+        return false
+    }
+
+    if plan.track == .Drop {
+        // Drain incoming request bytes briefly so closing sends a clean TCP FIN (not RST).
+        c.phase = .DropDrain
+        c.drained_bytes = c.inbox.len()
+        c.inbox.clear()
+        c.last_active_ns = now_ns
+        if c.closed_in || c.drained_bytes >= DROP_DRAIN_CAP {
+            s.stats.dropped += 1
+            let elapsed_ms = if now_ns > c.created_ns { (now_ns - c.created_ns) / 1000000 } else { 0 }
+            emit_train_event(mut s, mut poll, "dropped", c.req_id, c.method, c.path, .Drop, 0, 0, 0, elapsed_ms, c.drained_bytes, now_ns)
+            shutdown_write_fd(cfd)
+            std.sys.Poll.deregister(mut poll, cfd) ?? ()
+            close_fd(cfd)
+            return false
+        }
+        // Wait briefly for remaining request bytes (up to 60ms) before silent FIN close.
+        c.release_ns = now_ns + 60000000
+        let _ = watch(mut poll, cfd, std.sys.Interest.of(.Readable))
+        s.conns.insert(cfd, move c)
+        return true
+    }
+
+    // Track is Normal, Latency, or Slow -> dial real upstream TCP socket.
+    let conn_res: Option<(i32, bool)> = try {
+        match std.sys.Net.connect_start(s.cfg.upstream.to_socket_addr())? {
+            .Connected { fd } => .Some((std.os.into_raw(move fd), false)),
+            .InProgress { fd } => .Some((std.os.into_raw(move fd), true)),
+        }
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let .Some((ufd, in_prog)) = conn_res else {
+        s.stats.errors += 1
+        emit_train_event(mut s, mut poll, "error", c.req_id, c.method, c.path, c.track, 502, 0, 0, 0, 0, now_ns)
+        if is_http {
+            write_http_text(502, "Bad Gateway", "text/plain; charset=utf-8", "switchyard: upstream unreachable\n", mut c.outbox)
+            c.want_close = true
+            c.phase = .Forwarding
+            let (ok, _) = flush_conn(mut poll, cfd, mut c, now_ns)
+            if ok {
+                s.conns.insert(cfd, move c)
+                return true
+            }
+        }
+        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+        close_fd(cfd)
+        return false
+    }
+
+    let u = Conn.new(.ProxyUpstream, c.req_id, cfd, now_ns)
+    u.connecting = in_prog
+    u.track = c.track
+    u.method = c.method.clone()
+    u.path = c.path.clone()
+    if is_http {
+        rewrite_request_connection_close(c.inbox.view_of(), head_len, mut u.outbox)
+    } else {
+        u.outbox.push_bytes(c.inbox.view_of())
+    }
+    c.inbox.clear()
+    c.peer = ufd
+    c.phase = .Forwarding
+    c.last_active_ns = now_ns
+    if c.track == .Latency { s.stats.delayed += 1 }
+    if c.track == .Slow { s.stats.slowed += 1 }
+
+    let (uok, usent) = flush_conn(mut poll, ufd, mut u, now_ns)
+    if !uok {
+        s.stats.errors += 1
+        close_fd(ufd)
+        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+        close_fd(cfd)
+        return false
+    }
+    s.stats.bytes_in += usent
+    let cok = watch(mut poll, cfd, std.sys.Interest.of(.Readable))
+    if !cok {
+        std.sys.Poll.deregister(mut poll, ufd) ?? ()
+        close_fd(ufd)
+        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+        close_fd(cfd)
+        return false
+    }
+    emit_train_event(mut s, mut poll, "upstream_tx", c.req_id, c.method, c.path, c.track, 0, c.delay_ms, c.slow_bps, 0, u.outbox.len() + usent, now_ns)
+    s.conns.insert(ufd, move u)
+    s.conns.insert(cfd, move c)
+    true
+}
+
+pub fn finalize_client_drop(mut s: ProxyState, mut poll: std.sys.Poller, cfd: i32, c: Conn, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    s.stats.dropped += 1
+    let elapsed_ms = if now_ns > c.created_ns { (now_ns - c.created_ns) / 1000000 } else { 0 }
+    emit_train_event(mut s, mut poll, "dropped", c.req_id, c.method, c.path, .Drop, 0, 0, 0, elapsed_ms, c.drained_bytes, now_ns)
+    shutdown_write_fd(cfd)
+    std.sys.Poll.deregister(mut poll, cfd) ?? ()
+    close_fd(cfd)
+}
+
+pub fn try_dispatch_client(mut s: ProxyState, mut poll: std.sys.Poller, cfd: i32, move c: Conn, force_raw: bool, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    if s.cfg.chaos.paused {
+        c.phase = .PausedQueue
+        if c.inbox.len() > 0 {
+            if parse_request_head(c.inbox.view_of()) is .Some(h) {
+                c.method = h.method
+                c.path = h.path
+            }
+        }
+        let _ = watch(mut poll, cfd, std.sys.Interest.of(.Readable))
+        s.conns.insert(cfd, move c)
+        return
+    }
+    if force_raw || c.inbox.len() > MAX_HEAD_BYTES {
+        c.method = "TCP"
+        c.path = "stream"
+        let _ = connect_and_pair(mut s, mut poll, cfd, move c, 0, false, now_ns)
+        return
+    }
+    match parse_request_head(c.inbox.view_of()) {
+        .Some(head) => {
+            c.method = head.method
+            c.path = head.path
+            let _ = connect_and_pair(mut s, mut poll, cfd, move c, head.head_len, head.is_http, now_ns)
+        },
+        .None => {
+            if c.closed_in && c.inbox.len() > 0 {
+                c.method = "TCP"
+                c.path = "stream"
+                let _ = connect_and_pair(mut s, mut poll, cfd, move c, 0, false, now_ns)
+            } else if c.closed_in {
+                std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                close_fd(cfd)
+            } else {
+                let _ = watch(mut poll, cfd, std.sys.Interest.of(.Readable))
+                s.conns.insert(cfd, move c)
+            }
+        },
+    }
+}
+
+pub fn accept_proxy_all(mut s: ProxyState, mut poll: std.sys.Poller, listener: i32, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let cfd = std.os.into_raw(move client)
+        if count_active_requests(s) >= s.cfg.max_conns {
+            s.stats.errors += 1
+            reset_fd(cfd)
+            continue
+        }
+        let id = s.next_id
+        s.next_id += 1
+        s.stats.total += 1
+        let c = Conn.new(.ProxyClient, id, -1, now_ns)
+        if s.cfg.chaos.paused {
+            c.phase = .PausedQueue
+        }
+        if !watch(mut poll, cfd, std.sys.Interest.of(.Readable)) {
+            close_fd(cfd)
+            continue
+        }
+        emit_train_event(mut s, mut poll, "accept", id, "TCP", "arriving", .Normal, 0, 0, 0, 0, 0, now_ns)
+        s.conns.insert(cfd, move c)
+    }
+}
+
+pub fn accept_ui_all(mut s: ProxyState, mut poll: std.sys.Poller, listener: i32, now_ns: u64) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let fd = std.os.into_raw(move client)
+        if !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+            close_fd(fd)
+            continue
+        }
+        s.conns.insert(fd, Conn.new(.UiHttp, 0, -1, now_ns))
+    }
+}
+
+pub fn handle_ui_request(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, move c: Conn, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    let head = match parse_request_head(c.inbox.view_of()) {
+        .Some(h) => h,
+        .None => {
+            if c.inbox.len() > MAX_HEAD_BYTES || c.closed_in {
+                close_single_fd(mut s, mut poll, fd, false)
+            } else {
+                let _ = watch(mut poll, fd, std.sys.Interest.of(.Readable))
+                s.conns.insert(fd, move c)
+            }
+            return
+        },
+    }
+    if !head.is_http {
+        close_single_fd(mut s, mut poll, fd, false)
+        return
+    }
+    if head.content_length > MAX_BODY_BYTES {
+        write_http_text(413, "Payload Too Large", "application/json", "{\"error\":\"body too large\"}", mut c.outbox)
+        c.want_close = true
+        let (ok, _) = flush_conn(mut poll, fd, mut c, now_ns)
+        if ok { s.conns.insert(fd, move c) } else { close_single_fd(mut s, mut poll, fd, false) }
+        return
+    }
+    if c.inbox.len() < head.head_len + head.content_length && !c.closed_in {
+        let _ = watch(mut poll, fd, std.sys.Interest.of(.Readable))
+        s.conns.insert(fd, move c)
+        return
+    }
+    let clean_path = try { head.path.split_once("?")?.before } catch { std.NotFound {} => head.path.clone() }
+    let body = c.inbox.view_range(head.head_len, if head.head_len + head.content_length <= c.inbox.len() { head.head_len + head.content_length } else { c.inbox.len() })
+
+    if head.method == "OPTIONS" {
+        write_http_text(204, "No Content", "text/plain", "", mut c.outbox)
+        c.want_close = true
+    } else if head.method == "GET" && (clean_path == "/" || clean_path == "/index.html") {
+        write_http_text(200, "OK", "text/html; charset=utf-8", s.ui_html_cache, mut c.outbox)
+        c.want_close = true
+    } else if head.method == "GET" && clean_path == "/api/state" {
+        let j = std.bytes.Bytes.with_capacity(320)
+        write_state_json(s, now_ns, mut j)
+        write_http_response(200, "OK", "application/json", j.view_of(), mut c.outbox)
+        c.want_close = true
+    } else if head.method == "POST" && clean_path == "/api/config" {
+        let was_paused = s.cfg.chaos.paused
+        let patch_ok = try {
+            apply_config_json(mut s.cfg.chaos, body)?
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        if patch_ok {
+            let j = std.bytes.Bytes.with_capacity(320)
+            write_state_json(s, now_ns, mut j)
+            write_http_response(200, "OK", "application/json", j.view_of(), mut c.outbox)
+            c.want_close = true
+            c.inbox.clear()
+            let (ok, _) = flush_conn(mut poll, fd, mut c, now_ns)
+            if ok { s.conns.insert(fd, move c) } else { close_single_fd(mut s, mut poll, fd, false) }
+            emit_state_sse(mut s, mut poll, "config", now_ns)
+            if was_paused && !s.cfg.chaos.paused {
+                release_paused_queue(mut s, mut poll, now_ns)
+            }
+            return
+        } else {
+            write_http_text(400, "Bad Request", "application/json", "{\"error\":\"invalid JSON config\"}", mut c.outbox)
+            c.want_close = true
+        }
+    } else if head.method == "POST" && clean_path == "/api/reset-stats" {
+        s.stats = Stats.new()
+        let j = std.bytes.Bytes.with_capacity(320)
+        write_state_json(s, now_ns, mut j)
+        write_http_response(200, "OK", "application/json", j.view_of(), mut c.outbox)
+        c.want_close = true
+        c.inbox.clear()
+        let (ok, _) = flush_conn(mut poll, fd, mut c, now_ns)
+        if ok { s.conns.insert(fd, move c) } else { close_single_fd(mut s, mut poll, fd, false) }
+        emit_state_sse(mut s, mut poll, "stats", now_ns)
+        return
+    } else if head.method == "GET" && clean_path == "/api/events" {
+        c.role = .UiSse
+        c.inbox.clear()
+        write_sse_headers(mut c.outbox)
+        let init_j = std.bytes.Bytes.with_capacity(320)
+        write_state_json(s, now_ns, mut init_j)
+        write_sse_frame("state", init_j.view_of(), mut c.outbox)
+        s.sse_fds.push(fd)
+        let (ok, _) = flush_conn(mut poll, fd, mut c, now_ns)
+        if ok { s.conns.insert(fd, move c) } else { close_single_fd(mut s, mut poll, fd, false) }
+        return
+    } else if head.method == "GET" && clean_path == "/favicon.ico" {
+        write_http_text(204, "No Content", "text/plain", "", mut c.outbox)
+        c.want_close = true
+    } else {
+        write_http_text(404, "Not Found", "application/json", "{\"error\":\"not found\"}", mut c.outbox)
+        c.want_close = true
+    }
+    c.inbox.clear()
+    let (ok, _) = flush_conn(mut poll, fd, mut c, now_ns)
+    if ok { s.conns.insert(fd, move c) } else { close_single_fd(mut s, mut poll, fd, false) }
+}
+
+pub fn release_paused_queue(mut s: ProxyState, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    let keys_view = s.conns.keys_view()
+    let queued = Vec.new()
+    for i in 0..keys_view.len() {
+        let fd = keys_view[i]
+        if s.conns.get_view(fd) is .Some(c) {
+            if c.role == .ProxyClient && c.phase == .PausedQueue {
+                queued.push(fd)
+            }
+        }
+    }
+    for i in 0..queued.len() {
+        let fd = queued[i]
+        if s.conns.remove(fd) is .Some(c) {
+            c.phase = .AwaitHead
+            let force_raw = c.inbox.len() > 0 && now_ns >= c.created_ns + RAW_TCP_SNIFF_NS
+            try_dispatch_client(mut s, mut poll, fd, move c, force_raw, now_ns)
+        }
+    }
+}
+
+pub fn finish_proxy_pair_ok(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, move c: Conn, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    let client_c = if c.role == .ProxyClient {
+        s.stats.ok += 1
+        let elapsed_ms = if now_ns > c.created_ns { (now_ns - c.created_ns) / 1000000 } else { 0 }
+        emit_train_event(mut s, mut poll, "complete", c.req_id, c.method, c.path, c.track, c.status, c.delay_ms, c.slow_bps, elapsed_ms, c.tx_bytes, now_ns)
+        true
+    } else {
+        false
+    }
+    if !client_c && c.peer >= 0 {
+        let found_peer = false
+        let pr_id: u64 = 0
+        let pr_method = ""
+        let pr_path = ""
+        let pr_track = Track.Normal
+        let pr_status: u16 = 0
+        let pr_delay_ms: u64 = 0
+        let pr_slow_bps: u64 = 0
+        let pr_created_ns: u64 = 0
+        let pr_tx_bytes: u64 = 0
+        if s.conns.get_view(c.peer) is .Some(peer) {
+            found_peer = true
+            pr_id = peer.req_id
+            pr_method = peer.method.clone()
+            pr_path = peer.path.clone()
+            pr_track = peer.track
+            pr_status = peer.status
+            pr_delay_ms = peer.delay_ms
+            pr_slow_bps = peer.slow_bps
+            pr_created_ns = peer.created_ns
+            pr_tx_bytes = peer.tx_bytes
+        }
+        if found_peer {
+            s.stats.ok += 1
+            let elapsed_ms = if now_ns > pr_created_ns { (now_ns - pr_created_ns) / 1000000 } else { 0 }
+            emit_train_event(mut s, mut poll, "complete", pr_id, pr_method, pr_path, pr_track, pr_status, pr_delay_ms, pr_slow_bps, elapsed_ms, pr_tx_bytes, now_ns)
+        }
+    }
+    s.conns.insert(fd, move c)
+    close_pair(mut s, mut poll, fd, false)
+}
+
+pub fn handle_conn_event(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, readable: bool, writable: bool, dead: bool, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    let .Some(c) = s.conns.remove(fd) else { return }
+    c.last_active_ns = now_ns
+
+    if c.role == .UiSse {
+        if dead || readable {
+            let tmp = std.bytes.Bytes.with_capacity(256)
+            match read_some(fd, mut tmp, 256) {
+                .Ended => {
+                    s.conns.insert(fd, move c)
+                    close_single_fd(mut s, mut poll, fd, false)
+                    return
+                },
+                .Failed => {
+                    s.conns.insert(fd, move c)
+                    close_single_fd(mut s, mut poll, fd, false)
+                    return
+                },
+                _ => (),
+            }
+        }
+        let (ok, _) = flush_conn(mut poll, fd, mut c, now_ns)
+        if ok { s.conns.insert(fd, move c) } else { close_single_fd(mut s, mut poll, fd, false) }
+        return
+    }
+
+    if c.role == .UiHttp {
+        if dead && !readable && c.outbox.len() == 0 {
+            s.conns.insert(fd, move c)
+            close_single_fd(mut s, mut poll, fd, false)
+            return
+        }
+        if readable {
+            match read_some(fd, mut c.inbox, 4096) {
+                .Moved(_) => {
+                    handle_ui_request(mut s, mut poll, fd, move c, now_ns)
+                    return
+                },
+                .Ended => {
+                    c.closed_in = true
+                    if c.inbox.len() > 0 {
+                        handle_ui_request(mut s, mut poll, fd, move c, now_ns)
+                    } else {
+                        s.conns.insert(fd, move c)
+                        close_single_fd(mut s, mut poll, fd, false)
+                    }
+                    return
+                },
+                .Blocked => (),
+                .Failed => {
+                    s.conns.insert(fd, move c)
+                    close_single_fd(mut s, mut poll, fd, false)
+                    return
+                },
+            }
+        }
+        let (ok, _) = flush_conn(mut poll, fd, mut c, now_ns)
+        if ok { s.conns.insert(fd, move c) } else { close_single_fd(mut s, mut poll, fd, false) }
+        return
+    }
+
+    // ProxyClient or ProxyUpstream
+    if c.connecting && (writable || dead) {
+        let f = std.os.from_raw(fd)
+        let ok = try { std.sys.Net.connect_finish(f)?; true } catch { std.sys.IoError { kind: _, path: _ } => false }
+        let _ = std.os.into_raw(move f)
+        if !ok {
+            s.stats.errors += 1
+            emit_train_event(mut s, mut poll, "error", c.req_id, c.method, c.path, c.track, 502, 0, 0, 0, 0, now_ns)
+            s.conns.insert(fd, move c)
+            close_pair(mut s, mut poll, fd, false)
+            return
+        }
+        c.connecting = false
+    } else if dead && !readable && c.outbox.len() == 0 {
+        if c.role == .ProxyClient && c.phase == .DropDrain {
+            finalize_client_drop(mut s, mut poll, fd, c, now_ns)
+            return
+        }
+        if c.peer >= 0 && c.tx_bytes > 0 {
+            finish_proxy_pair_ok(mut s, mut poll, fd, move c, now_ns)
+        } else {
+            s.conns.insert(fd, move c)
+            close_pair(mut s, mut poll, fd, false)
+        }
+        return
+    }
+
+    if c.role == .ProxyClient && c.phase == .DropDrain {
+        if readable {
+            let tmp = std.bytes.Bytes.with_capacity(4096)
+            match read_some(fd, mut tmp, 4096) {
+                .Moved(n) => {
+                    c.drained_bytes += n
+                    if c.drained_bytes >= DROP_DRAIN_CAP {
+                        finalize_client_drop(mut s, mut poll, fd, c, now_ns)
+                        return
+                    }
+                },
+                .Ended => {
+                    finalize_client_drop(mut s, mut poll, fd, c, now_ns)
+                    return
+                },
+                .Failed => {
+                    finalize_client_drop(mut s, mut poll, fd, c, now_ns)
+                    return
+                },
+                .Blocked => (),
+            }
+        }
+        let _ = watch(mut poll, fd, std.sys.Interest.of(.Readable))
+        s.conns.insert(fd, move c)
+        return
+    }
+
+    if c.role == .ProxyClient && (c.phase == .AwaitHead || c.phase == .PausedQueue) {
+        if readable {
+            match read_some(fd, mut c.inbox, 4096) {
+                .Moved(n) => {
+                    c.rx_bytes += n
+                    s.stats.bytes_in += n
+                    try_dispatch_client(mut s, mut poll, fd, move c, false, now_ns)
+                    return
+                },
+                .Ended => {
+                    c.closed_in = true
+                    try_dispatch_client(mut s, mut poll, fd, move c, false, now_ns)
+                    return
+                },
+                .Blocked => (),
+                .Failed => {
+                    std.sys.Poll.deregister(mut poll, fd) ?? ()
+                    close_fd(fd)
+                    return
+                },
+            }
+        }
+        let _ = watch(mut poll, fd, std.sys.Interest.of(.Readable))
+        s.conns.insert(fd, move c)
+        return
+    }
+
+    // Forwarding phase (paired ProxyClient <-> ProxyUpstream).
+    let peer_fd = c.peer
+    let alive = true
+    let finish_now = false
+    if readable && !c.connecting {
+        let tmp = std.bytes.Bytes.with_capacity(8192)
+        match read_some(fd, mut tmp, 8192) {
+            .Moved(n) => {
+                c.rx_bytes += n
+                if c.role == .ProxyUpstream && !c.status_emitted {
+                    let st = parse_response_status(tmp.view_of())
+                    c.status = st
+                    c.status_emitted = true
+                    if s.conns.remove(peer_fd) is .Some(client_c) {
+                        client_c.status = st
+                        client_c.status_emitted = true
+                        // Apply response latency hold ONCE per request (when first response bytes arrive).
+                        if !client_c.delay_armed && client_c.delay_ms > 0 {
+                            client_c.release_ns = now_ns + client_c.delay_ms * 1000000
+                            if client_c.slow_bps == 0 {
+                                client_c.delay_armed = true
+                            }
+                            if !client_c.delay_emitted {
+                                client_c.delay_emitted = true
+                                emit_train_event(mut s, mut poll, "delayed", client_c.req_id, client_c.method, client_c.path, client_c.track, st, client_c.delay_ms, client_c.slow_bps, 0, n, now_ns)
+                            }
+                        }
+                        emit_train_event(mut s, mut poll, "upstream_rx", client_c.req_id, client_c.method, client_c.path, client_c.track, st, client_c.delay_ms, client_c.slow_bps, 0, n, now_ns)
+                        client_c.outbox.push_bytes(tmp.view_of())
+                        let (pok, pmoved) = flush_conn(mut poll, peer_fd, mut client_c, now_ns)
+                        s.stats.bytes_out += pmoved
+                        s.conns.insert(peer_fd, move client_c)
+                        if !pok {
+                            alive = false
+                        }
+                    } else {
+                        alive = false
+                    }
+                } else if s.conns.remove(peer_fd) is .Some(peer) {
+                    peer.outbox.push_bytes(tmp.view_of())
+                    let (pok, pmoved) = flush_conn(mut poll, peer_fd, mut peer, now_ns)
+                    if peer.role == .ProxyClient {
+                        s.stats.bytes_out += pmoved
+                    } else {
+                        s.stats.bytes_in += pmoved
+                    }
+                    s.conns.insert(peer_fd, move peer)
+                    if !pok {
+                        alive = false
+                    }
+                } else {
+                    alive = false
+                }
+            },
+            .Blocked => (),
+            .Ended => {
+                c.closed_in = true
+                if s.conns.remove(peer_fd) is .Some(peer) {
+                    if peer.outbox.len() == 0 {
+                        shutdown_write_fd(peer_fd)
+                    }
+                    let peer_done = peer.closed_in && peer.outbox.len() == 0
+                    let resp_done = c.role == .ProxyUpstream && peer.outbox.len() == 0
+                    s.conns.insert(peer_fd, move peer)
+                    if (c.outbox.len() == 0 && peer_done) || resp_done {
+                        finish_now = true
+                        alive = false
+                    }
+                } else {
+                    finish_now = true
+                    alive = false
+                }
+            },
+            .Failed => {
+                alive = false
+            },
+        }
+    }
+
+    if alive {
+        let (ok, moved) = flush_conn(mut poll, fd, mut c, now_ns)
+        if c.role == .ProxyClient {
+            s.stats.bytes_out += moved
+        } else {
+            s.stats.bytes_in += moved
+        }
+        if !ok {
+            alive = false
+        } else if c.outbox.len() == 0 && s.conns.get_view(peer_fd) is .Some(peer) {
+            if peer.closed_in {
+                shutdown_write_fd(fd)
+                if c.closed_in || c.role == .ProxyClient {
+                    finish_now = true
+                    alive = false
+                }
+            }
+        }
+    }
+
+    if !alive {
+        if finish_now || (c.role == .ProxyClient && c.tx_bytes > 0 && c.outbox.len() == 0) {
+            finish_proxy_pair_ok(mut s, mut poll, fd, move c, now_ns)
+        } else {
+            s.conns.insert(fd, move c)
+            close_pair(mut s, mut poll, fd, false)
+        }
+    } else {
+        s.conns.insert(fd, move c)
+    }
+}
+
+pub fn tick_timers(mut s: ProxyState, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+    let keys_view = s.conns.keys_view()
+    let fds = Vec.with_capacity(keys_view.len())
+    for i in 0..keys_view.len() { fds.push(keys_view[i]) }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        if s.conns.remove(fd) is .Some(c) {
+            if c.role == .ProxyClient && c.phase == .DropDrain {
+                if now_ns >= c.release_ns {
+                    finalize_client_drop(mut s, mut poll, fd, c, now_ns)
+                } else {
+                    s.conns.insert(fd, move c)
+                }
+            } else if c.role == .ProxyClient && c.phase == .AwaitHead && c.inbox.len() > 0 && now_ns >= c.created_ns + RAW_TCP_SNIFF_NS {
+                try_dispatch_client(mut s, mut poll, fd, move c, true, now_ns)
+            } else if c.role == .ProxyClient && c.phase == .Forwarding && c.outbox.len() > 0 && now_ns >= c.release_ns {
+                let (ok, moved) = flush_conn(mut poll, fd, mut c, now_ns)
+                s.stats.bytes_out += moved
+                if !ok {
+                    if c.want_close && c.outbox.len() == 0 {
+                        finish_proxy_pair_ok(mut s, mut poll, fd, move c, now_ns)
+                    } else {
+                        s.conns.insert(fd, move c)
+                        close_pair(mut s, mut poll, fd, false)
+                    }
+                } else if c.outbox.len() == 0 && c.peer >= 0 {
+                    let up_ended = match s.conns.get_view(c.peer) {
+                        .Some(up) => up.closed_in,
+                        .None => true,
+                    }
+                    if up_ended {
+                        shutdown_write_fd(fd)
+                        finish_proxy_pair_ok(mut s, mut poll, fd, move c, now_ns)
+                    } else {
+                        s.conns.insert(fd, move c)
+                    }
+                } else {
+                    s.conns.insert(fd, move c)
+                }
+            } else if c.role == .ProxyClient && c.phase == .PausedQueue && now_ns > c.created_ns + MAX_HOLD_NS {
+                s.stats.errors += 1
+                s.conns.insert(fd, move c)
+                close_pair(mut s, mut poll, fd, false)
+            } else if c.role != .UiSse && now_ns > c.last_active_ns + IDLE_TIMEOUT_NS {
+                if c.role == .UiHttp {
+                    s.conns.insert(fd, move c)
+                    close_single_fd(mut s, mut poll, fd, false)
+                } else {
+                    s.conns.insert(fd, move c)
+                    close_pair(mut s, mut poll, fd, false)
+                }
+            } else {
+                s.conns.insert(fd, move c)
+            }
+        }
+    }
+    if now_ns >= s.last_stats_ns + STATS_INTERVAL_NS {
+        s.last_stats_ns = now_ns
+        emit_state_sse(mut s, mut poll, "stats", now_ns)
+    }
+}
+
+pub fn open_listener(ep: Endpoint) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(ep.to_socket_addr(), std.sys.ListenOptions {})?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(l, true)?
+        .None
+    } catch { err => .Some(err) }
+    let raw = std.os.into_raw(move l)
+    if blocked is .Some(e) {
+        close_fd(raw)
+        fail e
+    }
+    raw
+}
+
+pub fn run_server(move cfg: AppConfig) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, SockFfi } {
+    let _ = SockFfi.set_signal(SIGPIPE, SIG_IGN)
+    let res: u8 = try {
+        let proxy_fd = open_listener(cfg.listen)?
+        let ui_fd: i32 = if cfg.ui_enabled {
+            try {
+                open_listener(cfg.ui)?
+            } catch {
+                e => {
+                    close_fd(proxy_fd)
+                    fail e
+                },
+            }
+        } else {
+            -1
+        }
+        let poll_opt: Option<std.sys.Poller> = try {
+            .Some(std.sys.Poll.open()?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(poll) = poll_opt else {
+            if ui_fd >= 0 { close_fd(ui_fd) }
+            close_fd(proxy_fd)
+            std.sys.Stdio.eprintln("switchyard: failed to open poller")
+            return 1
+        }
+        let _ = watch_token(mut poll, proxy_fd, LISTENER_PROXY_TOK, std.sys.Interest.of(.Readable))
+        if ui_fd >= 0 {
+            let _ = watch_token(mut poll, ui_fd, LISTENER_UI_TOK, std.sys.Interest.of(.Readable))
+        }
+        let now0 = std.sys.Clock.now()
+        let s = ProxyState {
+            cfg: cfg,
+            rng: Rng.new(cfg.seed),
+            stats: Stats.new(),
+            conns: Map.new(),
+            sse_fds: Vec.new(),
+            next_id: 1,
+            start_ns: now0,
+            last_stats_ns: now0,
+            ui_html_cache: ui_html(),
+        }
+        std.sys.Stdio.write_out("Switchyard (Blood 0.0.25) listening:\n") ?? ()
+        std.sys.Stdio.write_out("  proxy:    http://${s.cfg.listen.text()} -> http://${s.cfg.upstream.text()}\n") ?? ()
+        if s.cfg.ui_enabled {
+            std.sys.Stdio.write_out("  ui/api:   http://${s.cfg.ui.text()}/  (demo: ?demo=1)\n") ?? ()
+        }
+        std.sys.Stdio.write_out("  chaos:    latency=${s.cfg.chaos.latency_ms}ms jitter=${s.cfg.chaos.jitter_ms}ms drop=${s.cfg.chaos.drop_pct}% reset=${s.cfg.chaos.reset_pct}% slow=${s.cfg.chaos.slow_bps}B/s paused=${s.cfg.chaos.paused}\n") ?? ()
+        std.sys.Stdio.write_out("  warning:  pre-alpha dev tool; loopback HTTP/TCP only (no TLS)\n") ?? ()
+
+        let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+        loop {
+            let wait_ns: u64 = if s.conns.len() > 0 { 10000000 } else { 100000000 }
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(wait_ns))?
+            let now_ns = std.sys.Clock.now()
+            for i in 0..ready.len() {
+                let ev = ready[i]
+                if ev.token.raw == LISTENER_PROXY_TOK {
+                    accept_proxy_all(mut s, mut poll, proxy_fd, now_ns)
+                } else if ev.token.raw == LISTENER_UI_TOK {
+                    accept_ui_all(mut s, mut poll, ui_fd, now_ns)
+                } else {
+                    let fd = (ev.token.raw - 1).to_i32()
+                    handle_conn_event(mut s, mut poll, fd, ev.readable, ev.writable, ev.hangup || ev.error, now_ns)
+                }
+            }
+            tick_timers(mut s, mut poll, std.sys.Clock.now())
+        }
+        std.sys.Poll.close(mut poll) ?? ()
+        if ui_fd >= 0 { close_fd(ui_fd) }
+        close_fd(proxy_fd)
+        0
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("switchyard error: $err")
+            1
+        },
+    }
+    res
+}

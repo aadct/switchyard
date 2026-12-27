@@ -1,0 +1,375 @@
+namespace switchyard
+
+pub struct HttpReqHead {
+    pub is_http: bool,
+    pub method: str,
+    pub path: str,
+    pub head_len: u64,
+    pub content_length: u64,
+}
+
+pub fn starts_with_bytes(hay: [u8], prefix: str) -> bool {
+    if hay.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if hay[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn find_bytes_from(hay: [u8], from: u64, needle: str) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(from)
+    }
+    if from + nlen > hay.len() {
+        return .None
+    }
+    let first = needle.byte(0)
+    let limit = hay.len() - nlen + 1
+    let i = from
+    while i < limit {
+        if hay[i] == first {
+            let ok = true
+            for j in 1..nlen {
+                if hay[i + j] != needle.byte(j) {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_header_end(buf: [u8]) -> Option<u64> {
+    match find_bytes_from(buf, 0, "\r\n\r\n") {
+        .Some(pos) => .Some(pos + 4),
+        .None => .None,
+    }
+}
+
+pub fn is_http_method_prefix(buf: [u8]) -> bool {
+    starts_with_bytes(buf, "GET ") ||
+    starts_with_bytes(buf, "POST ") ||
+    starts_with_bytes(buf, "PUT ") ||
+    starts_with_bytes(buf, "DELETE ") ||
+    starts_with_bytes(buf, "PATCH ") ||
+    starts_with_bytes(buf, "HEAD ") ||
+    starts_with_bytes(buf, "OPTIONS ") ||
+    starts_with_bytes(buf, "TRACE ")
+}
+
+pub fn bytes_to_sanitized_str(buf: [u8], from: u64, to: u64, max_len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if to - from < max_len { to - from } else { max_len })
+    let end = if to - from > max_len { from + max_len } else { to }
+    let i = from
+    while i < end {
+        let ch = buf[i]
+        // Keep printable ASCII so malformed/binary paths never break UTF-8 or SSE framing.
+        if ch >= 32 && ch <= 126 {
+            b.push_byte(ch)
+        } else {
+            b.push_byte('?')
+        }
+        i += 1
+    }
+    b.into_str_lossy()
+}
+
+pub fn parse_decimal_slice(buf: [u8], from: u64, to: u64) -> Option<u64> {
+    let i = from
+    while i < to && (buf[i] == ' ' || buf[i] == '\t') { i += 1 }
+    let j = to
+    while j > i && (buf[j - 1] == ' ' || buf[j - 1] == '\t' || buf[j - 1] == '\r') { j -= 1 }
+    if i >= j {
+        return .None
+    }
+    let acc: u64 = 0
+    while i < j {
+        let ch = buf[i]
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        let digit = (ch - '0').to_u64()
+        if acc > 1844674407370955161 {
+            return .None
+        }
+        acc = acc * 10 + digit
+        i += 1
+    }
+    .Some(acc)
+}
+
+pub fn parse_content_length(buf: [u8], head_len: u64) -> u64 {
+    let line_end = match find_bytes_from(buf, 0, "\r\n") {
+        .Some(p) => p,
+        .None => return 0,
+    }
+    let pos = line_end + 2
+    while pos + 2 < head_len {
+        let next = match find_bytes_from(buf, pos, "\r\n") {
+            .Some(p) => p,
+            .None => break,
+        }
+        if next == pos {
+            break
+        }
+        if next >= pos + 15 && std.bytes.eq_ignore_ascii_case(buf, pos, pos + 15, "content-length:") {
+            return parse_decimal_slice(buf, pos + 15, next) ?? 0
+        }
+        pos = next + 2
+    }
+    0
+}
+
+pub fn parse_request_head(buf: [u8]) -> Option<HttpReqHead> {
+    if buf.len() == 0 {
+        return .None
+    }
+    // Check if the leading bytes cannot possibly be an HTTP/1.x request method.
+    if buf.len() >= 8 && !is_http_method_prefix(buf) {
+        return .Some(HttpReqHead {
+            is_http: false,
+            method: "TCP",
+            path: "stream",
+            head_len: 0,
+            content_length: 0,
+        })
+    }
+    let head_len = match find_header_end(buf) {
+        .Some(n) => n,
+        .None => {
+            // Short non-HTTP payload (e.g. raw TCP ping) without CRLFCRLF won't wait forever;
+            // caller may treat as raw TCP once timeout passes or buffer exceeds MAX_HEAD_BYTES.
+            return .None
+        },
+    }
+    if !is_http_method_prefix(buf) {
+        return .Some(HttpReqHead {
+            is_http: false,
+            method: "TCP",
+            path: "stream",
+            head_len: 0,
+            content_length: 0,
+        })
+    }
+    let line_end = find_bytes_from(buf, 0, "\r\n") ?? head_len
+    let sp1 = std.bytes.find_byte(buf, 0, line_end, ' ')
+    if sp1 >= line_end {
+        return .Some(HttpReqHead {
+            is_http: false,
+            method: "TCP",
+            path: "stream",
+            head_len: 0,
+            content_length: 0,
+        })
+    }
+    let sp2 = std.bytes.find_byte(buf, sp1 + 1, line_end, ' ')
+    let method = bytes_to_sanitized_str(buf, 0, sp1, 12)
+    let path_end = if sp2 < line_end { sp2 } else { line_end }
+    let path = bytes_to_sanitized_str(buf, sp1 + 1, path_end, 128)
+    let cl = parse_content_length(buf, head_len)
+    .Some(HttpReqHead {
+        is_http: true,
+        method: method,
+        path: path,
+        head_len: head_len,
+        content_length: cl,
+    })
+}
+
+/// Copies an HTTP/1.x request head into `out`, stripping any incoming `Connection:`
+/// header and injecting `Connection: close` so each request-response maps cleanly
+/// to one railway trip with no keep-alive hangs. Body bytes after `head_len` are copied verbatim.
+pub fn rewrite_request_connection_close(raw: [u8], head_len: u64, mut out: std.bytes.Bytes) {
+    let first_end = match find_bytes_from(raw, 0, "\r\n") {
+        .Some(p) => p,
+        .None => {
+            out.push_bytes(raw)
+            return
+        },
+    }
+    // Request line + CRLF
+    for i in 0..(first_end + 2) {
+        out.push_byte(raw[i])
+    }
+    let pos = first_end + 2
+    while pos + 2 <= head_len {
+        let next = match find_bytes_from(raw, pos, "\r\n") {
+            .Some(p) => p,
+            .None => break,
+        }
+        if next == pos {
+            break
+        }
+        let is_conn = next >= pos + 11 && std.bytes.eq_ignore_ascii_case(raw, pos, pos + 11, "connection:")
+        let is_proxy_conn = next >= pos + 17 && std.bytes.eq_ignore_ascii_case(raw, pos, pos + 17, "proxy-connection:")
+        if !is_conn && !is_proxy_conn {
+            for i in pos..(next + 2) {
+                out.push_byte(raw[i])
+            }
+        }
+        pos = next + 2
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if head_len < raw.len() {
+        for i in head_len..raw.len() {
+            out.push_byte(raw[i])
+        }
+    }
+}
+
+/// Extracts HTTP status code (e.g. 200, 404, 502) from the beginning of a response buffer.
+pub fn parse_response_status(buf: [u8]) -> u16 {
+    if !starts_with_bytes(buf, "HTTP/") {
+        return 0
+    }
+    let sp1 = std.bytes.find_byte(buf, 0, buf.len(), ' ')
+    if sp1 + 4 > buf.len() {
+        return 0
+    }
+    let d0 = buf[sp1 + 1]
+    let d1 = buf[sp1 + 2]
+    let d2 = buf[sp1 + 3]
+    if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' || d2 < '0' || d2 > '9' {
+        return 0
+    }
+    ((d0 - '0').to_u64() * 100 + (d1 - '0').to_u64() * 10 + (d2 - '0').to_u64()).to_u16()
+}
+
+pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' {
+            out.push_str("\\\"")
+        } else if ch == '\\' {
+            out.push_str("\\\\")
+        } else if ch == '\n' {
+            out.push_str("\\n")
+        } else if ch == '\r' {
+            out.push_str("\\r")
+        } else if ch == '\t' {
+            out.push_str("\\t")
+        } else if ch < 32 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(ch)
+        }
+    }
+}
+
+pub fn apply_config_json(mut cfg: ChaosConfig, body: [u8]) fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(body)
+    if cur.opt_field("latency_ms")? is .Some(v) {
+        cfg.latency_ms = v.as_u64()?
+    }
+    if cur.opt_field("jitter_ms")? is .Some(v) {
+        cfg.jitter_ms = v.as_u64()?
+    }
+    if cur.opt_field("drop_pct")? is .Some(v) {
+        cfg.drop_pct = v.as_u64()?
+    }
+    if cur.opt_field("reset_pct")? is .Some(v) {
+        cfg.reset_pct = v.as_u64()?
+    }
+    if cur.opt_field("slow_bps")? is .Some(v) {
+        cfg.slow_bps = v.as_u64()?
+    }
+    if cur.opt_field("paused")? is .Some(v) {
+        cfg.paused = v.as_bool()?
+    }
+    clamp_config(mut cfg)
+}
+
+pub fn write_http_response(status: u16, reason: str, content_type: str, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+}
+
+pub fn write_http_text(status: u16, reason: str, content_type: str, body: str, mut out: std.bytes.Bytes) {
+    let tmp = std.bytes.Bytes.with_capacity(body.len())
+    tmp.push_str(body)
+    write_http_response(status, reason, content_type, tmp.view_of(), mut out)
+}
+
+pub fn write_sse_headers(mut out: std.bytes.Bytes) {
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\nretry: 1000\n\n")
+}
+
+pub fn write_sse_frame(event_name: str, payload_json: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("event: ")
+    out.push_str(event_name)
+    out.push_str("\ndata: ")
+    out.push_bytes(payload_json)
+    out.push_str("\n\n")
+}
+
+test "parse_request_head parses HTTP GET and POST Content-Length" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /api/orders HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 17\r\nConnection: keep-alive\r\n\r\n{\"item\":\"ticket\"}")
+    let h = parse_request_head(raw.view_of())
+    assert h is .Some(_)
+    if h is .Some(head) {
+        assert head.is_http
+        assert head.method == "POST"
+        assert head.path == "/api/orders"
+        assert head.content_length == 17
+        let rew = std.bytes.Bytes.new()
+        rewrite_request_connection_close(raw.view_of(), head.head_len, mut rew)
+        let s = rew.to_str() ?? ""
+        assert s.contains("Connection: close\r\n")
+        assert !s.contains("keep-alive")
+        assert s.ends_with("{\"item\":\"ticket\"}")
+    }
+}
+
+test "parse_request_head falls back to TCP for non-HTTP bytes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("PING_RAW_DATA\n")
+    let h = parse_request_head(raw.view_of())
+    assert h is .Some(_)
+    if h is .Some(head) {
+        assert !head.is_http
+        assert head.method == "TCP"
+    }
+}
+
+test "parse_response_status parses HTTP status" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 201 Created\r\n\r\n")
+    assert parse_response_status(b.view_of()) == 201
+}
+
+test "apply_config_json patches and clamps values" {
+    let cfg = ChaosConfig {}
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"latency_ms\":500,\"drop_pct\":120,\"reset_pct\":15,\"slow_bps\":250,\"paused\":true}")
+    apply_config_json(mut cfg, b.view_of())?
+    assert cfg.latency_ms == 500
+    assert cfg.drop_pct == 100
+    assert cfg.reset_pct == 15
+    assert cfg.slow_bps == 250
+    assert cfg.paused
+}
+
+test "push_json_escaped neutralizes quotes and newlines" {
+    let out = std.bytes.Bytes.new()
+    push_json_escaped(mut out, "a\"b\\c\nd\re")
+    assert (out.to_str() ?? "") == "a\\\"b\\\\c\\nd\\re"
+}

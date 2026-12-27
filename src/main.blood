@@ -1,0 +1,25 @@
+namespace switchyard
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    provide { switchyard.SockFfi } {
+        let args = std.os.args()
+        let cfg = try {
+            parse_args(args)?
+        } catch {
+            ArgError { message } => {
+                std.sys.Stdio.eprintln("switchyard: $message")
+                return 2
+            },
+        }
+        if cfg.show_help {
+            std.sys.Stdio.write_out(usage_text()) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            return 0
+        }
+        if cfg.demo_hint {
+            std.sys.Stdio.write_out("Switchyard standalone demo runs directly in any browser without a backend:\n  Open web/index.html?demo=1 (or switchyard_demo.html) on desktop or phone.\n  To run live mode with simulated upstream traffic:\n  python3 scripts/demo_upstream.py 127.0.0.1:9000 &\n  ./switchyard --listen 127.0.0.1:8080 --upstream 127.0.0.1:9000 --ui-port 8081\n") ?? ()
+            return 0
+        }
+        run_server(move cfg)
+    }
+}

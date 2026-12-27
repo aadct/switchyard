@@ -1,0 +1,278 @@
+namespace switchyard
+
+pub const DEFAULT_LISTEN_PORT: u16 = 8080
+pub const DEFAULT_UPSTREAM_PORT: u16 = 9000
+pub const DEFAULT_UI_PORT: u16 = 8081
+pub const DEFAULT_MAX_CONNS: u64 = 256
+pub const DEFAULT_SEED: u64 = 6491872830106203629
+
+pub const MAX_LATENCY_MS: u64 = 60000
+pub const MAX_JITTER_MS: u64 = 30000
+pub const MAX_SLOW_BPS: u64 = 100000000
+pub const MAX_HEAD_BYTES: u64 = 16384
+pub const MAX_BODY_BYTES: u64 = 4096
+
+@derive(Copy)
+pub struct ChaosConfig {
+    pub latency_ms: u64 = 0,
+    pub jitter_ms: u64 = 0,
+    pub drop_pct: u64 = 0,
+    pub reset_pct: u64 = 0,
+    pub slow_bps: u64 = 0,
+    pub paused: bool = false,
+}
+
+@derive(Copy)
+pub struct Endpoint {
+    pub ip: std.sys.Ipv4Addr,
+    pub port: u16,
+}
+
+pub fn Endpoint.localhost(port: u16) -> Endpoint {
+    Endpoint { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+}
+
+pub fn Endpoint.to_socket_addr(e: Endpoint) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(e.ip, e.port)
+}
+
+pub fn Endpoint.text(e: Endpoint) -> str {
+    let s = e.ip.text()
+    s.push(":")
+    std.text.push_u64(mut s, e.port.to_u64())
+    s
+}
+
+pub struct AppConfig {
+    pub listen: Endpoint,
+    pub upstream: Endpoint,
+    pub ui_enabled: bool,
+    pub ui: Endpoint,
+    pub seed: u64,
+    pub max_conns: u64,
+    pub chaos: ChaosConfig,
+    pub show_help: bool,
+    pub demo_hint: bool,
+}
+
+pub fn AppConfig.defaults() -> AppConfig {
+    AppConfig {
+        listen: Endpoint.localhost(DEFAULT_LISTEN_PORT),
+        upstream: Endpoint.localhost(DEFAULT_UPSTREAM_PORT),
+        ui_enabled: true,
+        ui: Endpoint.localhost(DEFAULT_UI_PORT),
+        seed: DEFAULT_SEED,
+        max_conns: DEFAULT_MAX_CONNS,
+        chaos: ChaosConfig {},
+        show_help: false,
+        demo_hint: false,
+    }
+}
+
+pub struct ArgError {
+    pub message: str,
+}
+
+pub fn parse_port_u16(s: str, allow_zero: bool) -> u16 fails { ArgError } {
+    let n = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fail ArgError { message: "invalid port: $s" },
+        std.Overflow {} => fail ArgError { message: "port out of range: $s" },
+    }
+    if n > 65535 || (!allow_zero && n == 0) {
+        fail ArgError { message: "port must be in 1..65535: $s" }
+    }
+    n.to_u16()
+}
+
+pub fn parse_endpoint(raw: str, allow_zero_port: bool) -> Endpoint fails { ArgError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail ArgError { message: "empty address" }
+    }
+    if s.contains(":") {
+        let pair = try {
+            s.split_once(":")?
+        } catch {
+            std.NotFound {} => fail ArgError { message: "invalid host:port: $s" },
+        }
+        let host = if pair.before == "localhost" { "127.0.0.1" } else { pair.before }
+        let ip = try {
+            std.sys.Ipv4Addr.parse(host)?
+        } catch {
+            std.Malformed { .. } => fail ArgError { message: "invalid IPv4 host: $host" },
+        }
+        let port = parse_port_u16(pair.after, allow_zero_port)?
+        Endpoint { ip: ip, port: port }
+    } else {
+        let port = parse_port_u16(s, allow_zero_port)?
+        Endpoint.localhost(port)
+    }
+}
+
+pub fn parse_bounded_u64(flag: str, s: str, hi: u64) -> u64 fails { ArgError } {
+    let n = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fail ArgError { message: "$flag expects an integer, got: $s" },
+        std.Overflow {} => fail ArgError { message: "$flag overflow: $s" },
+    }
+    if n > hi {
+        fail ArgError { message: "$flag must be <= $hi, got: $n" }
+    }
+    n
+}
+
+pub fn clamp_config(mut c: ChaosConfig) {
+    if c.latency_ms > MAX_LATENCY_MS { c.latency_ms = MAX_LATENCY_MS }
+    if c.jitter_ms > MAX_JITTER_MS { c.jitter_ms = MAX_JITTER_MS }
+    if c.drop_pct > 100 { c.drop_pct = 100 }
+    if c.reset_pct > 100 { c.reset_pct = 100 }
+    if c.slow_bps > MAX_SLOW_BPS { c.slow_bps = MAX_SLOW_BPS }
+}
+
+pub fn parse_args(args: Vec<str>) -> AppConfig fails { ArgError } {
+    let cfg = AppConfig.defaults()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            cfg.show_help = true
+            return cfg
+        } else if a == "--demo" {
+            cfg.demo_hint = true
+            i += 1
+        } else if a == "--paused" {
+            cfg.chaos.paused = true
+            i += 1
+        } else if a == "--listen" || a == "-l" {
+            if i + 1 >= args.len() { fail ArgError { message: "$a requires an address" } }
+            cfg.listen = parse_endpoint(args[i + 1], false)?
+            i += 2
+        } else if a == "--upstream" || a == "-u" {
+            if i + 1 >= args.len() { fail ArgError { message: "$a requires an address" } }
+            cfg.upstream = parse_endpoint(args[i + 1], false)?
+            i += 2
+        } else if a == "--ui-port" {
+            if i + 1 >= args.len() { fail ArgError { message: "--ui-port requires a port" } }
+            let p = parse_port_u16(args[i + 1], true)?
+            if p == 0 {
+                cfg.ui_enabled = false
+            } else {
+                cfg.ui_enabled = true
+                cfg.ui = Endpoint { ip: cfg.ui.ip, port: p }
+            }
+            i += 2
+        } else if a == "--ui" {
+            if i + 1 >= args.len() { fail ArgError { message: "--ui requires host:port or 0" } }
+            let v = args[i + 1]
+            if v == "0" || v == "off" {
+                cfg.ui_enabled = false
+            } else {
+                let ep = parse_endpoint(v, true)?
+                if ep.port == 0 {
+                    cfg.ui_enabled = false
+                } else {
+                    cfg.ui_enabled = true
+                    cfg.ui = ep
+                }
+            }
+            i += 2
+        } else if a == "--latency-ms" {
+            if i + 1 >= args.len() { fail ArgError { message: "--latency-ms requires a number" } }
+            cfg.chaos.latency_ms = parse_bounded_u64("--latency-ms", args[i + 1], MAX_LATENCY_MS)?
+            i += 2
+        } else if a == "--jitter-ms" {
+            if i + 1 >= args.len() { fail ArgError { message: "--jitter-ms requires a number" } }
+            cfg.chaos.jitter_ms = parse_bounded_u64("--jitter-ms", args[i + 1], MAX_JITTER_MS)?
+            i += 2
+        } else if a == "--drop-pct" {
+            if i + 1 >= args.len() { fail ArgError { message: "--drop-pct requires 0..100" } }
+            cfg.chaos.drop_pct = parse_bounded_u64("--drop-pct", args[i + 1], 100)?
+            i += 2
+        } else if a == "--reset-pct" {
+            if i + 1 >= args.len() { fail ArgError { message: "--reset-pct requires 0..100" } }
+            cfg.chaos.reset_pct = parse_bounded_u64("--reset-pct", args[i + 1], 100)?
+            i += 2
+        } else if a == "--slow-bps" {
+            if i + 1 >= args.len() { fail ArgError { message: "--slow-bps requires bytes/sec" } }
+            cfg.chaos.slow_bps = parse_bounded_u64("--slow-bps", args[i + 1], MAX_SLOW_BPS)?
+            i += 2
+        } else if a == "--seed" {
+            if i + 1 >= args.len() { fail ArgError { message: "--seed requires u64" } }
+            cfg.seed = parse_bounded_u64("--seed", args[i + 1], std.u64.MAX)?
+            i += 2
+        } else if a == "--max-conns" {
+            if i + 1 >= args.len() { fail ArgError { message: "--max-conns requires 1..4096" } }
+            let mc = parse_bounded_u64("--max-conns", args[i + 1], 4096)?
+            if mc == 0 { fail ArgError { message: "--max-conns must be >= 1" } }
+            cfg.max_conns = mc
+            i += 2
+        } else {
+            fail ArgError { message: "unknown argument: $a (try --help)" }
+        }
+    }
+    cfg
+}
+
+pub fn usage_text() -> str {
+    """
+    Switchyard — 127.0.0.1 TCP/HTTP chaos proxy written in Blood 0.0.25
+
+    Usage:
+      switchyard [OPTIONS]
+
+    Options:
+      --listen HOST:PORT    Proxy listen address (default: 127.0.0.1:8080)
+      --upstream HOST:PORT  Upstream TCP/HTTP address (default: 127.0.0.1:9000)
+      --ui-port PORT        Control API + live web UI port on 127.0.0.1 (0 disables; default: 8081)
+      --ui HOST:PORT        Control API + live web UI bind address (or 'off')
+      --latency-ms N        Base response delay in ms (0..60000, default: 0)
+      --jitter-ms N         Random +/- jitter in ms (0..30000, default: 0)
+      --drop-pct N          Silent FIN drop probability 0..100 (default: 0)
+      --reset-pct N         True TCP RST (SO_LINGER) probability 0..100 (default: 0)
+      --slow-bps N          Response bandwidth throttle in bytes/sec (0=off, default: 0)
+      --paused              Start paused (hold incoming requests in entrance queue)
+      --seed N              Deterministic PRNG seed (u64)
+      --max-conns N         Maximum concurrent proxied connections (1..4096, default: 256)
+      --demo                Print hint for standalone browser demo mode
+      --help, -h            Show this help
+
+    Note: Unaudited pre-alpha software (blood 0.0.25). Loopback/local dev only; no TLS.
+    """
+}
+
+test "parse_args parses flags and defaults" {
+    let args: Vec<str> = ["--listen", "127.0.0.1:18080", "--upstream", "localhost:19000", "--ui-port", "18081", "--latency-ms", "250", "--jitter-ms", "40", "--drop-pct", "15", "--reset-pct", "10", "--slow-bps", "512", "--seed", "42", "--paused"]
+    let cfg = parse_args(args)?
+    assert cfg.listen.port == 18080
+    assert cfg.upstream.port == 19000
+    assert cfg.ui_enabled
+    assert cfg.ui.port == 18081
+    assert cfg.chaos.latency_ms == 250
+    assert cfg.chaos.jitter_ms == 40
+    assert cfg.chaos.drop_pct == 15
+    assert cfg.chaos.reset_pct == 10
+    assert cfg.chaos.slow_bps == 512
+    assert cfg.chaos.paused
+    assert cfg.seed == 42
+}
+
+test "parse_args accepts bare port and ui disable" {
+    let args: Vec<str> = ["--listen", "8899", "--ui-port", "0"]
+    let cfg = parse_args(args)?
+    assert cfg.listen.port == 8899
+    assert !cfg.ui_enabled
+}
+
+test "parse_args rejects out-of-range drop_pct" {
+    let args: Vec<str> = ["--drop-pct", "101"]
+    let failed = try { let _ = parse_args(args)?; false } catch { ArgError { .. } => true }
+    assert failed
+}
+
+test "parse_endpoint formats cleanly" {
+    let ep = parse_endpoint("127.0.0.1:8080", false)?
+    assert ep.text() == "127.0.0.1:8080"
+}
