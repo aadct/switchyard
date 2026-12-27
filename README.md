@@ -1,5 +1,12 @@
 # Switchyard
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-f59e0b)](https://aadct.github.io/switchyard/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+**[▶ Live Interactive Demo (GitHub Pages)](https://aadct.github.io/switchyard/)** — standalone browser simulation (no backend needed; try [`?preset=storm`](https://aadct.github.io/switchyard/?preset=storm) or [`?preset=slow&match=/api`](https://aadct.github.io/switchyard/?preset=slow&match=/api)).
+
+![Switchyard railway-interlocking demo](docs/switchyard_demo.png)
+
 A small loopback (`127.0.0.1`) TCP/HTTP chaos proxy written in **Blood `0.0.25`**, with a live railway-interlocking web panel where requests travel as articulated trains across animated switches, holding loops, slow freight spurs, a silent FIN drop siding, and a kernel `TCP RST` derail spur.
 
 > **Pre-alpha notice:** Built on Blood `0.0.25` (pre-alpha). Unaudited local-dev tool only — **no TLS**, no authentication, binds to `127.0.0.1` by default, do not expose to the internet or production traffic.
@@ -119,7 +126,7 @@ curl -i http://127.0.0.1:8080/api/orders
 
 ### Standalone demo (no backend, phone-friendly)
 
-Open `web/index.html?demo=1` in any modern browser. Append `&preset=lag|slow|flaky|storm|clear` or `&match=/api` to customize the scene.
+Try the hosted demo at **[aadct.github.io/switchyard](https://aadct.github.io/switchyard/)** (defaults to standalone demo mode), or open `docs/index.html` / `web/index.html?demo=1` locally in any modern browser. Append `?preset=lag|slow|flaky|storm|clear` or `&match=/api` to customize the scene.
 
 ### CLI flags
 

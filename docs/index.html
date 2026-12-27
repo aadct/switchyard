@@ -1,0 +1,1804 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1016">
+<title>Switchyard — Blood Chaos Proxy</title>
+<style>
+  :root {
+    --bg: #0b1016;
+    --panel: #121923;
+    --panel-2: #17212e;
+    --border: #253244;
+    --text: #e6edf5;
+    --muted: #8fa1b5;
+    --ok: #34d399;
+    --ok-dim: rgba(52, 211, 153, 0.16);
+    --lat: #f59e0b;
+    --lat-dim: rgba(245, 158, 11, 0.16);
+    --slow: #38bdf8;
+    --slow-dim: rgba(56, 189, 248, 0.16);
+    --drop: #94a3b8;
+    --drop-dim: rgba(148, 163, 184, 0.16);
+    --rst: #f43f5e;
+    --rst-dim: rgba(244, 63, 94, 0.18);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100%;
+  }
+  body {
+    padding: 10px 12px 24px;
+    max-width: 1320px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    background: linear-gradient(180deg, #16202c 0%, #101721 100%);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px; min-width: 0;
+  }
+  .logo {
+    width: 32px; height: 32px; border-radius: 8px;
+    background: #0f1722;
+    border: 1px solid #2e4057;
+    display: grid; place-items: center;
+    flex-shrink: 0;
+  }
+  .title-wrap { display: flex; flex-direction: column; gap: 1px; }
+  .title-row { display: flex; align-items: center; gap: 8px; }
+  h1 {
+    margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.02em;
+  }
+  .sub {
+    font-size: 11px; color: var(--muted); font-family: var(--mono);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: min(68vw, 520px);
+  }
+  .badge {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    letter-spacing: 0.08em; padding: 2px 7px; border-radius: 999px;
+    border: 1px solid transparent; display: inline-flex; align-items: center; gap: 5px;
+    text-transform: uppercase;
+  }
+  .badge-dot {
+    width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+  .badge.live { color: var(--ok); background: var(--ok-dim); border-color: rgba(52,211,153,0.4); }
+  .badge.demo { color: var(--lat); background: var(--lat-dim); border-color: rgba(245,158,11,0.4); }
+  .badge.off { color: var(--rst); background: var(--rst-dim); border-color: rgba(244,63,94,0.4); }
+  .top-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .btn {
+    appearance: none; border: 1px solid var(--border); background: var(--panel-2);
+    color: var(--text); font-family: var(--sans); font-size: 12px; font-weight: 600;
+    padding: 6px 10px; border-radius: 8px; cursor: pointer;
+    transition: background 120ms, border-color 120ms, transform 80ms;
+    user-select: none; touch-action: manipulation;
+  }
+  .btn:hover { background: #1e2b3c; border-color: #3a4f69; }
+  .btn:active { transform: translateY(1px); }
+  .btn.active-ok { background: var(--ok-dim); border-color: rgba(52,211,153,0.55); color: var(--ok); }
+  .btn.active-lat { background: var(--lat-dim); border-color: rgba(245,158,11,0.55); color: var(--lat); }
+  .btn.active-slow { background: var(--slow-dim); border-color: rgba(56,189,248,0.55); color: var(--slow); }
+  .btn.active-rst { background: var(--rst-dim); border-color: rgba(244,63,94,0.55); color: var(--rst); }
+  .btn.active-pause { background: rgba(244,63,94,0.22); border-color: var(--rst); color: #fda4af; }
+
+  .yard-card {
+    position: relative;
+    background: #0c1118;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.03), 0 10px 28px rgba(0,0,0,0.35);
+  }
+  #yard {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    max-height: 520px;
+    min-height: 250px;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  @media (max-width: 640px) {
+    #yard { aspect-ratio: 16 / 10; min-height: 225px; }
+    .sub { font-size: 10px; max-width: 72vw; }
+    h1 { font-size: 14px; }
+    .btn { padding: 5px 8px; font-size: 11px; }
+  }
+  .train-tip {
+    position: absolute;
+    left: 10px; top: 10px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    background: rgba(11, 16, 22, 0.9);
+    border: 1px solid #35475e;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text);
+    pointer-events: none;
+    display: none;
+    max-width: calc(100% - 20px);
+    backdrop-filter: blur(4px);
+  }
+  .train-tip.show { display: block; }
+
+  .stats-strip {
+    display: grid;
+    grid-template-columns: repeat(9, minmax(0, 1fr));
+    gap: 6px;
+  }
+  @media (max-width: 900px) {
+    .stats-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  }
+  @media (max-width: 480px) {
+    .stats-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  .stat {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 7px 9px;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .stat-k {
+    font-family: var(--mono); font-size: 10px; color: var(--muted);
+    letter-spacing: 0.06em; text-transform: uppercase;
+  }
+  .stat-v {
+    font-family: var(--mono); font-size: 16px; font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  .c-ok { color: var(--ok); }
+  .c-lat { color: var(--lat); }
+  .c-slow { color: var(--slow); }
+  .c-drop { color: var(--drop); }
+  .c-rst { color: var(--rst); }
+
+  .controls-grid {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 920px) {
+    .controls-grid { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .panel-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap;
+  }
+  .panel-title {
+    font-size: 12px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--muted); font-family: var(--mono);
+  }
+  .presets {
+    display: flex; gap: 6px; flex-wrap: wrap;
+  }
+  .sliders {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 14px;
+  }
+  @media (max-width: 560px) {
+    .sliders { grid-template-columns: 1fr; }
+  }
+  .lever {
+    display: flex; flex-direction: column; gap: 5px;
+    background: #0e141d; border: 1px solid #1e2a38;
+    border-radius: 10px; padding: 9px 10px;
+  }
+  .lever-top {
+    display: flex; align-items: baseline; justify-content: space-between; gap: 6px;
+  }
+  .lever-label {
+    font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px;
+  }
+  .swatch { width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+  .lever-val {
+    font-family: var(--mono); font-size: 13px; font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+  input[type=range] {
+    width: 100%; height: 22px; margin: 0;
+    appearance: none; background: transparent; cursor: pointer;
+    touch-action: pan-y;
+  }
+  input[type=range]::-webkit-slider-runnable-track {
+    height: 6px; border-radius: 999px; background: #223042;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    appearance: none; width: 18px; height: 18px; border-radius: 50%;
+    background: var(--thumb, #e2e8f0); border: 2px solid #0b1016;
+    margin-top: -6px; box-shadow: 0 1px 6px rgba(0,0,0,0.5);
+  }
+  input[type=range]::-moz-range-track {
+    height: 6px; border-radius: 999px; background: #223042;
+  }
+  input[type=range]::-moz-range-thumb {
+    width: 18px; height: 18px; border-radius: 50%;
+    background: var(--thumb, #e2e8f0); border: 2px solid #0b1016;
+  }
+  .lever-hint {
+    font-size: 10px; color: var(--muted); font-family: var(--mono);
+  }
+
+  .tape {
+    font-family: var(--mono); font-size: 11px; line-height: 1.45;
+    background: #0a0f15; border: 1px solid #1c2633; border-radius: 9px;
+    padding: 8px; height: 176px; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 3px;
+  }
+  .tape-row {
+    display: grid; grid-template-columns: 44px 52px 1fr auto; gap: 6px;
+    padding: 3px 5px; border-radius: 5px; align-items: center;
+    background: rgba(255,255,255,0.015);
+    cursor: pointer; border: 1px solid transparent;
+  }
+  .tape-row:hover { background: rgba(255,255,255,0.05); }
+  .tape-row.selected { background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); }
+  .tape-detail {
+    display: none; flex-direction: column; gap: 5px;
+    background: #0d141d; border: 1px solid #263547; border-radius: 8px;
+    padding: 7px 9px; font-family: var(--mono); font-size: 11px; color: var(--text);
+  }
+  .tape-detail.show { display: flex; }
+  .tape-detail-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .tape-detail-cmd { color: #93c5fd; word-break: break-all; font-size: 10.5px; }
+  .match-bar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    background: #0e141d; border: 1px solid #1e2a38;
+    border-radius: 10px; padding: 8px 10px;
+  }
+  .match-input {
+    flex: 1 1 140px; min-width: 110px;
+    background: #0a0f15; color: var(--text);
+    border: 1px solid #2a394c; border-radius: 7px;
+    padding: 5px 8px; font-family: var(--mono); font-size: 12px;
+    outline: none;
+  }
+  .match-input:focus { border-color: var(--slow); }
+  .chip {
+    appearance: none; border: 1px solid #253244; background: #141d28;
+    color: var(--muted); font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 4px 8px; border-radius: 999px; cursor: pointer;
+  }
+  .chip:hover { color: var(--text); border-color: #3b4f69; }
+  .chip.active { color: var(--ok); border-color: rgba(52,211,153,0.55); background: var(--ok-dim); }
+  .tape-id { color: #64748b; }
+  .tape-tag {
+    font-size: 10px; font-weight: 700; text-align: center;
+    padding: 1px 4px; border-radius: 4px; text-transform: uppercase;
+  }
+  .tag-ok { color: var(--ok); background: var(--ok-dim); }
+  .tag-latency { color: var(--lat); background: var(--lat-dim); }
+  .tag-slow { color: var(--slow); background: var(--slow-dim); }
+  .tag-drop { color: var(--drop); background: var(--drop-dim); }
+  .tag-reset { color: var(--rst); background: var(--rst-dim); }
+  .tape-path { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+  .tape-meta { color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+  .foot {
+    display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    padding: 2px 4px;
+  }
+  .foot code {
+    color: #cbd5e1; background: #141d28; padding: 1px 5px;
+    border-radius: 4px; border: 1px solid #243244;
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <path d="M2 15H11C14 15 15 8 18.5 8H22" stroke="#f59e0b" stroke-width="2" stroke-linecap="round"/>
+        <path d="M2 15H22" stroke="#34d399" stroke-width="2" stroke-linecap="round"/>
+        <path d="M11 15C13.5 15 14.5 20 17.5 20H21" stroke="#f43f5e" stroke-width="2" stroke-linecap="round"/>
+        <circle cx="9.5" cy="15" r="2.2" fill="#e6edf5"/>
+      </svg>
+    </div>
+    <div class="title-wrap">
+      <div class="title-row">
+        <h1>SWITCHYARD</h1>
+        <span id="modeBadge" class="badge demo"><span class="badge-dot"></span>DEMO</span>
+      </div>
+      <div id="endpointLine" class="sub">Blood 0.0.25 chaos proxy · standalone simulation</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <button id="btnPause" class="btn" type="button">Pause</button>
+    <button id="btnBurst" class="btn" type="button">Burst ×8</button>
+    <button id="btnAuto" class="btn active-ok" type="button">Auto: ON</button>
+    <button id="btnMode" class="btn" type="button">Demo Mode</button>
+    <button id="btnResetStats" class="btn" type="button">Clear Stats</button>
+  </div>
+</header>
+
+<section class="yard-card">
+  <canvas id="yard"></canvas>
+  <div id="trainTip" class="train-tip"></div>
+</section>
+
+<section class="stats-strip" aria-label="Counters">
+  <div class="stat"><span class="stat-k">Total</span><span id="stTotal" class="stat-v">0</span></div>
+  <div class="stat"><span class="stat-k">OK</span><span id="stOk" class="stat-v c-ok">0</span></div>
+  <div class="stat"><span class="stat-k">Held</span><span id="stDelayed" class="stat-v c-lat">0</span></div>
+  <div class="stat"><span class="stat-k">Slow</span><span id="stSlowed" class="stat-v c-slow">0</span></div>
+  <div class="stat"><span class="stat-k">Drop FIN</span><span id="stDropped" class="stat-v c-drop">0</span></div>
+  <div class="stat"><span class="stat-k">TCP RST</span><span id="stReset" class="stat-v c-rst">0</span></div>
+  <div class="stat"><span class="stat-k">Errors</span><span id="stErrors" class="stat-v c-rst">0</span></div>
+  <div class="stat"><span class="stat-k">Active</span><span id="stActive" class="stat-v">0</span></div>
+  <div class="stat"><span class="stat-k">p95 ms</span><span id="stP95" class="stat-v">—</span></div>
+</section>
+
+<section class="controls-grid">
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Interlocking Levers</span>
+      <div class="presets">
+        <button class="btn" data-preset="clear" type="button">Clear</button>
+        <button class="btn" data-preset="lag" type="button">Lag 500ms</button>
+        <button class="btn" data-preset="slow" type="button">Slow Drip</button>
+        <button class="btn" data-preset="flaky" type="button">Flaky 30%</button>
+        <button class="btn" data-preset="storm" type="button">Storm</button>
+      </div>
+    </div>
+    <div class="match-bar">
+      <span class="lever-label" style="font-size:11px;color:var(--muted);font-family:var(--mono);text-transform:uppercase;letter-spacing:0.05em;">Route Rule</span>
+      <input id="inMatchPrefix" class="match-input" type="text" placeholder="All paths (or /api)" autocomplete="off" spellcheck="false">
+      <button class="chip" data-match="" type="button">All</button>
+      <button class="chip" data-match="/api" type="button">/api</button>
+      <button class="chip" data-match="/checkout" type="button">/checkout</button>
+      <button class="chip" data-match="/auth" type="button">/auth</button>
+      <span id="matchHint" class="lever-hint" style="width:100%;">Non-matching paths (e.g. /health) bypass chaos on Express Mainline</span>
+    </div>
+    <div class="sliders">
+      <label class="lever">
+        <div class="lever-top">
+          <span class="lever-label"><span class="swatch" style="background:var(--lat)"></span>Latency Hold</span>
+          <span id="valLatency" class="lever-val c-lat">0 ms</span>
+        </div>
+        <input id="slLatency" type="range" min="0" max="2000" step="25" value="0" style="--thumb:#f59e0b">
+        <span class="lever-hint">Upper holding loop · holds response once per trip</span>
+      </label>
+
+      <label class="lever">
+        <div class="lever-top">
+          <span class="lever-label"><span class="swatch" style="background:#eab308"></span>Jitter ±</span>
+          <span id="valJitter" class="lever-val" style="color:#eab308">0 ms</span>
+        </div>
+        <input id="slJitter" type="range" min="0" max="600" step="20" value="0" style="--thumb:#eab308">
+        <span class="lever-hint">Deterministic PRNG spread on delay loop</span>
+      </label>
+
+      <label class="lever">
+        <div class="lever-top">
+          <span class="lever-label"><span class="swatch" style="background:var(--slow)"></span>Slow Drip</span>
+          <span id="valSlow" class="lever-val c-slow">OFF</span>
+        </div>
+        <input id="slSlow" type="range" min="0" max="2000" step="40" value="0" style="--thumb:#38bdf8">
+        <span class="lever-hint">Lower freight spur · throttle bytes/sec (0 = off)</span>
+      </label>
+
+      <label class="lever">
+        <div class="lever-top">
+          <span class="lever-label"><span class="swatch" style="background:var(--drop)"></span>Drop (FIN)</span>
+          <span id="valDrop" class="lever-val c-drop">0%</span>
+        </div>
+        <input id="slDrop" type="range" min="0" max="100" step="5" value="0" style="--thumb:#94a3b8">
+        <span class="lever-hint">Scrap siding · drain RX, silent FIN close</span>
+      </label>
+
+      <label class="lever">
+        <div class="lever-top">
+          <span class="lever-label"><span class="swatch" style="background:var(--rst)"></span>Reset (TCP RST)</span>
+          <span id="valReset" class="lever-val c-rst">0%</span>
+        </div>
+        <input id="slReset" type="range" min="0" max="100" step="5" value="0" style="--thumb:#f43f5e">
+        <span class="lever-hint">Derail spur · SO_LINGER {1,0} + close()</span>
+      </label>
+
+      <div class="lever" style="justify-content:center;gap:6px;">
+        <div class="lever-top">
+          <span class="lever-label"><span class="swatch" style="background:var(--ok)"></span>Quick Curl Test</span>
+          <button id="btnCopyCurl" class="btn" type="button" style="padding:3px 7px;font-size:11px;">Copy</button>
+        </div>
+        <div id="curlLine" class="lever-hint" style="color:#cbd5e1;word-break:break-all;">curl -i http://127.0.0.1:8080/api/orders</div>
+        <span class="lever-hint">Tap canvas tracks or trains to inspect live traffic</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Interlocking Tape</span>
+      <span id="tapeStatus" class="lever-hint">0 events · click row to replay</span>
+    </div>
+    <div id="tape" class="tape" aria-live="polite"></div>
+    <div id="tapeDetail" class="tape-detail">
+      <div class="tape-detail-top">
+        <span id="tapeDetailMeta"></span>
+        <button id="btnCopyReplay" class="btn" type="button" style="padding:3px 7px;font-size:10.5px;">Copy curl</button>
+      </div>
+      <div id="tapeDetailCmd" class="tape-detail-cmd"></div>
+    </div>
+  </div>
+</section>
+
+<footer class="foot">
+  <span>Loopback TCP/HTTP dev proxy · no TLS · Blood <code>0.0.25</code> pre-alpha</span>
+  <span>Standalone demo mode (GitHub Pages) · pass <code>?preset=storm</code> or <code>?match=/api</code></span>
+</footer>
+
+<script>
+(() => {
+  'use strict';
+
+  // ---- Geometry in logical 1000 x 560 interlocking coordinates ----
+  const VW = 1000, VH = 560;
+  const MAIN_Y = 285;
+  const IN_X = 55;
+  const QUEUE_X = 205;
+  const SWITCH_X = 325;
+  const MERGE_X = 760;
+  const UP_X = 935;
+
+  const PATHS = {
+    entry: [
+      {x: -30, y: MAIN_Y},
+      {x: QUEUE_X, y: MAIN_Y},
+      {x: SWITCH_X, y: MAIN_Y},
+    ],
+    normal: [
+      {x: SWITCH_X, y: MAIN_Y},
+      {x: 540, y: MAIN_Y},
+      {x: MERGE_X, y: MAIN_Y},
+      {x: UP_X, y: MAIN_Y},
+    ],
+    latency: [
+      {x: SWITCH_X, y: MAIN_Y},
+      {x: 395, y: 215},
+      {x: 455, y: 158},
+      {x: 645, y: 158},
+      {x: 705, y: 215},
+      {x: MERGE_X, y: MAIN_Y},
+      {x: UP_X, y: MAIN_Y},
+    ],
+    slow: [
+      {x: SWITCH_X, y: MAIN_Y},
+      {x: 395, y: 355},
+      {x: 455, y: 414},
+      {x: 645, y: 414},
+      {x: 705, y: 355},
+      {x: MERGE_X, y: MAIN_Y},
+      {x: UP_X, y: MAIN_Y},
+    ],
+    reset: [
+      {x: SWITCH_X, y: MAIN_Y},
+      {x: 375, y: 155},
+      {x: 428, y: 74},
+      {x: 608, y: 66},
+    ],
+    drop: [
+      {x: SWITCH_X, y: MAIN_Y},
+      {x: 375, y: 425},
+      {x: 430, y: 498},
+      {x: 608, y: 504},
+    ],
+  };
+
+  // Smooth corner rounding (Chaikin-like quadratic fillets) for railway curves.
+  function smoothCornerPts(raw, radius = 44, steps = 8) {
+    if (raw.length < 3) return raw;
+    const out = [raw[0]];
+    for (let i = 1; i < raw.length - 1; i++) {
+      const p0 = raw[i - 1], p1 = raw[i], p2 = raw[i + 1];
+      const d1 = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      const d2 = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+      const r = Math.min(radius, d1 * 0.42, d2 * 0.42);
+      const ax = p1.x - ((p1.x - p0.x) / d1) * r;
+      const ay = p1.y - ((p1.y - p0.y) / d1) * r;
+      const bx = p1.x + ((p2.x - p1.x) / d2) * r;
+      const by = p1.y + ((p2.y - p1.y) / d2) * r;
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        const u = 1 - t;
+        out.push({
+          x: u * u * ax + 2 * u * t * p1.x + t * t * bx,
+          y: u * u * ay + 2 * u * t * p1.y + t * t * by,
+        });
+      }
+    }
+    out.push(raw[raw.length - 1]);
+    return out;
+  }
+
+  function samplePolyline(rawPts) {
+    const pts = smoothCornerPts(rawPts);
+    const segs = [];
+    let total = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const dx = pts[i+1].x - pts[i].x;
+      const dy = pts[i+1].y - pts[i].y;
+      const len = Math.hypot(dx, dy);
+      segs.push({x0: pts[i].x, y0: pts[i].y, x1: pts[i+1].x, y1: pts[i+1].y, len, start: total});
+      total += len;
+    }
+    return {pts, segs, total};
+  }
+
+  function pointAt(poly, d) {
+    const clamped = Math.max(0, Math.min(poly.total, d));
+    for (let i = 0; i < poly.segs.length; i++) {
+      const s = poly.segs[i];
+      if (clamped <= s.start + s.len || i === poly.segs.length - 1) {
+        const t = s.len > 0 ? (clamped - s.start) / s.len : 0;
+        const x = s.x0 + (s.x1 - s.x0) * t;
+        const y = s.y0 + (s.y1 - s.y0) * t;
+        const ang = Math.atan2(s.y1 - s.y0, s.x1 - s.x0);
+        return {x, y, ang};
+      }
+    }
+    return {x: 0, y: MAIN_Y, ang: 0};
+  }
+
+  const POLY = {};
+  for (const k of Object.keys(PATHS)) POLY[k] = samplePolyline(PATHS[k]);
+
+  const TRACK_COLOR = {
+    normal: '#34d399',
+    latency: '#f59e0b',
+    slow: '#38bdf8',
+    drop: '#94a3b8',
+    reset: '#f43f5e',
+  };
+
+  const METHOD_COLOR = {
+    GET: '#2dd4bf',
+    POST: '#fb923c',
+    PUT: '#a78bfa',
+    PATCH: '#c084fc',
+    DELETE: '#f87171',
+    HEAD: '#60a5fa',
+    OPTIONS: '#94a3b8',
+    TCP: '#64748b',
+  };
+
+  const DEMO_ROUTES = [
+    ['GET', '/health', 120],
+    ['GET', '/health', 120],
+    ['GET', '/api/orders', 1420],
+    ['POST', '/auth/token', 480],
+    ['GET', '/api/search?q=switch', 2600],
+    ['PUT', '/api/cart', 910],
+    ['DELETE', '/api/sessions/9f', 220],
+    ['GET', '/api/metrics', 3100],
+    ['POST', '/checkout/pay', 640],
+  ];
+
+  // ---- App state ----
+  const params = new URLSearchParams(location.search);
+  const forceDemo = params.get('demo') !== '0';
+
+  const state = {
+    mode: forceDemo ? 'demo' : 'connecting',
+    listen: '127.0.0.1:8080',
+    upstream: '127.0.0.1:9000',
+    cfg: { latency_ms: 0, jitter_ms: 0, drop_pct: 0, reset_pct: 0, slow_bps: 0, paused: false, match_prefix: '' },
+    stats: { total: 0, ok: 0, delayed: 0, slowed: 0, dropped: 0, reset: 0, errors: 0, active: 0, queued: 0 },
+    samplesMs: [],
+    trains: new Map(),
+    particles: [],
+    ringEffects: [],
+    tape: [],
+    selectedTapeId: null,
+    nextDemoId: 1,
+    autoDemo: true,
+    demoTimer: 0,
+    demoActive: 0,
+    switchAngle: 0,
+    switchTarget: 0,
+    lastTrack: 'normal',
+    lastTrackFlash: 0,
+    upstreamFlash: 0,
+    shake: 0,
+    selectedTrain: null,
+    sse: null,
+    cfgSendTimer: null,
+  };
+
+  // Smooth switch target blade angle based on active track
+  const SWITCH_ANGLES = {
+    reset: -0.58,
+    latency: -0.34,
+    normal: 0,
+    slow: 0.34,
+    drop: 0.58,
+  };
+
+  // ---- DOM refs ----
+  const $ = id => document.getElementById(id);
+  const canvas = $('yard');
+  const ctx = canvas.getContext('2d');
+  const trainTip = $('trainTip');
+  const modeBadge = $('modeBadge');
+  const endpointLine = $('endpointLine');
+  const curlLine = $('curlLine');
+  const btnPause = $('btnPause');
+  const btnBurst = $('btnBurst');
+  const btnAuto = $('btnAuto');
+  const btnMode = $('btnMode');
+  const btnResetStats = $('btnResetStats');
+  const btnCopyCurl = $('btnCopyCurl');
+  const slLatency = $('slLatency');
+  const slJitter = $('slJitter');
+  const slSlow = $('slSlow');
+  const slDrop = $('slDrop');
+  const slReset = $('slReset');
+  const inMatchPrefix = $('inMatchPrefix');
+  const matchHint = $('matchHint');
+  const tapeEl = $('tape');
+  const tapeStatus = $('tapeStatus');
+  const tapeDetail = $('tapeDetail');
+  const tapeDetailMeta = $('tapeDetailMeta');
+  const tapeDetailCmd = $('tapeDetailCmd');
+  const btnCopyReplay = $('btnCopyReplay');
+
+  function setBadge(mode) {
+    state.mode = mode;
+    if (mode === 'live') {
+      modeBadge.className = 'badge live';
+      modeBadge.innerHTML = '<span class="badge-dot"></span>LIVE';
+      endpointLine.textContent = `${state.listen} → ${state.upstream} · Blood 0.0.25 SSE`;
+      curlLine.textContent = `curl -i http://${state.listen}/api/orders`;
+      btnMode.textContent = 'Switch to Demo';
+      btnAuto.style.display = 'none';
+      btnBurst.textContent = 'Reload Live';
+    } else if (mode === 'connecting') {
+      modeBadge.className = 'badge demo';
+      modeBadge.innerHTML = '<span class="badge-dot"></span>SYNC';
+      endpointLine.textContent = 'Connecting to Blood proxy SSE...';
+      btnMode.textContent = 'Demo Mode';
+    } else {
+      modeBadge.className = 'badge demo';
+      modeBadge.innerHTML = '<span class="badge-dot"></span>DEMO';
+      endpointLine.textContent = 'Standalone browser simulation · no backend needed';
+      curlLine.textContent = 'curl -i http://127.0.0.1:8080/api/orders';
+      btnMode.textContent = 'Try Live';
+      btnAuto.style.display = '';
+      btnBurst.textContent = 'Burst ×8';
+    }
+  }
+
+  function renderControls() {
+    const c = state.cfg;
+    slLatency.value = String(Math.min(2000, c.latency_ms));
+    slJitter.value = String(Math.min(600, c.jitter_ms));
+    slSlow.value = String(Math.min(2000, c.slow_bps));
+    slDrop.value = String(c.drop_pct);
+    slReset.value = String(c.reset_pct);
+    $('valLatency').textContent = `${c.latency_ms} ms`;
+    $('valJitter').textContent = `${c.jitter_ms} ms`;
+    $('valSlow').textContent = c.slow_bps > 0 ? `${c.slow_bps} B/s` : 'OFF';
+    $('valDrop').textContent = `${c.drop_pct}%`;
+    $('valReset').textContent = `${c.reset_pct}%`;
+    btnPause.textContent = c.paused ? 'Resume' : 'Pause';
+    btnPause.className = c.paused ? 'btn active-pause' : 'btn';
+    const mp = c.match_prefix || '';
+    if (document.activeElement !== inMatchPrefix) inMatchPrefix.value = mp;
+    document.querySelectorAll('[data-match]').forEach(ch => {
+      ch.className = ch.dataset.match === mp ? 'chip active' : 'chip';
+    });
+    matchHint.textContent = mp
+      ? `Chaos applies only to paths starting with "${mp}" · others ride Express Mainline`
+      : 'All paths match · set a prefix (e.g. /api) to spare /health';
+  }
+
+  function p95(arr) {
+    if (!arr.length) return '—';
+    const sorted = [...arr].sort((a, b) => a - b);
+    const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
+    return Math.round(sorted[idx]);
+  }
+
+  function renderStats() {
+    const s = state.stats;
+    $('stTotal').textContent = s.total;
+    $('stOk').textContent = s.ok;
+    $('stDelayed').textContent = s.delayed;
+    $('stSlowed').textContent = s.slowed;
+    $('stDropped').textContent = s.dropped;
+    $('stReset').textContent = s.reset;
+    $('stErrors').textContent = s.errors;
+    $('stActive').textContent = state.mode === 'live' ? s.active : state.trains.size;
+    $('stP95').textContent = p95(state.samplesMs);
+  }
+
+  function buildReplayCurl(r) {
+    const m = (r.method && r.method !== 'TCP') ? r.method : 'GET';
+    const flag = m === 'GET' ? '' : `-X ${m} `;
+    const p = (r.path && r.path.startsWith('/')) ? r.path : '/';
+    return `curl -i ${flag}http://${state.listen}${p}`;
+  }
+
+  function renderTapeDetail() {
+    const r = state.tape.find(x => x.id === state.selectedTapeId);
+    if (!r) {
+      tapeDetail.className = 'tape-detail';
+      return;
+    }
+    tapeDetail.className = 'tape-detail show';
+    tapeDetailMeta.textContent = `#${r.id} · ${(r.track || 'normal').toUpperCase()} · ${r.meta || ''}`;
+    tapeDetailCmd.textContent = buildReplayCurl(r);
+  }
+
+  function renderTape() {
+    const frag = document.createDocumentFragment();
+    for (const r of state.tape) {
+      const row = document.createElement('div');
+      row.className = r.id === state.selectedTapeId ? 'tape-row selected' : 'tape-row';
+      row.addEventListener('click', () => {
+        state.selectedTapeId = state.selectedTapeId === r.id ? null : r.id;
+        renderTape();
+        renderTapeDetail();
+      });
+      const id = document.createElement('span');
+      id.className = 'tape-id';
+      id.textContent = `#${r.id}`;
+      const tag = document.createElement('span');
+      const tk = r.track || 'normal';
+      tag.className = `tape-tag tag-${tk}`;
+      tag.textContent = r.label || tk;
+      const path = document.createElement('span');
+      path.className = 'tape-path';
+      path.textContent = `${r.method} ${r.path}`;
+      const meta = document.createElement('span');
+      meta.className = 'tape-meta';
+      meta.textContent = r.meta || '';
+      row.append(id, tag, path, meta);
+      frag.appendChild(row);
+    }
+    tapeEl.replaceChildren(frag);
+    tapeStatus.textContent = `${state.tape.length} recent · click row to replay`;
+    renderTapeDetail();
+  }
+
+  function pushTape(ev) {
+    state.tape.unshift(ev);
+    if (state.tape.length > 40) state.tape.length = 40;
+    renderTape();
+  }
+
+  // ---- Particles & visual FX ----
+  function spawnSparks(x, y, color, count) {
+    for (let i = 0; i < count; i++) {
+      const a = -Math.PI * 0.9 + Math.random() * Math.PI * 1.4;
+      const spd = 70 + Math.random() * 210;
+      state.particles.push({
+        x, y, vx: Math.cos(a) * spd, vy: Math.sin(a) * spd - 40,
+        life: 0.45 + Math.random() * 0.5, maxLife: 0.95,
+        r: 1.5 + Math.random() * 2.5, color, kind: 'spark',
+      });
+    }
+    state.ringEffects.push({ x, y, r: 6, life: 0.55, maxLife: 0.55, color });
+  }
+
+  function spawnSteam(x, y, color) {
+    if (state.particles.length > 180) return;
+    state.particles.push({
+      x, y,
+      vx: -14 + Math.random() * 10,
+      vy: -20 - Math.random() * 18,
+      life: 0.7 + Math.random() * 0.4, maxLife: 1.1,
+      r: 3 + Math.random() * 3.5, color: color || 'rgba(226,232,240,0.55)', kind: 'steam',
+    });
+  }
+
+  // ---- Train lifecycle ----
+  function createTrain(ev, simulated) {
+    const id = ev.id;
+    const t = {
+      id,
+      method: ev.method || 'GET',
+      path: ev.path || '/',
+      track: ev.track || 'normal',
+      phase: 'entry', // entry | queued | track | hold | done
+      dist: 0,
+      speed: 310,
+      delayMs: ev.delay_ms || 0,
+      holdRemainingMs: 0,
+      holdTotalMs: 0,
+      slowBps: ev.slow_bps || 0,
+      status: ev.status || 0,
+      bytes: ev.bytes || 256,
+      totalMs: ev.total_ms || 0,
+      opacity: 1,
+      steamTimer: 0,
+      cars: Math.max(1, Math.min(4, Math.ceil((ev.bytes || 256) / 650))),
+      x: -30, y: MAIN_Y, ang: 0,
+      simulated,
+      doneEmitted: false,
+      derailed: false,
+      fadeOut: false,
+      bornAt: performance.now(),
+    };
+    state.trains.set(id, t);
+    return t;
+  }
+
+  function throwSwitch(track) {
+    state.lastTrack = track;
+    state.switchTarget = SWITCH_ANGLES[track] ?? 0;
+    state.lastTrackFlash = 1.0;
+  }
+
+  function handleLiveEvent(type, ev) {
+    if (type === 'state' || type === 'config' || type === 'stats') {
+      if (ev.listen) state.listen = ev.listen;
+      if (ev.upstream) state.upstream = ev.upstream;
+      if (ev.config && type !== 'stats') {
+        state.cfg = { ...state.cfg, ...ev.config };
+        renderControls();
+      } else if (ev.config && document.activeElement?.tagName !== 'INPUT') {
+        state.cfg = { ...state.cfg, ...ev.config };
+        renderControls();
+      }
+      if (ev.stats) {
+        state.stats = { ...ev.stats, active: ev.active || 0, queued: ev.queued || 0 };
+        renderStats();
+      }
+      setBadge('live');
+      return;
+    }
+    if (type === 'accept') {
+      const t = createTrain(ev, false);
+      if (state.cfg.paused) t.phase = 'queued';
+      renderStats();
+      return;
+    }
+    let t = state.trains.get(ev.id);
+    if (!t) t = createTrain(ev, false);
+    if (ev.method && ev.method !== 'TCP') t.method = ev.method;
+    if (ev.path && ev.path !== 'arriving') t.path = ev.path;
+    if (ev.bytes) {
+      t.bytes = Math.max(t.bytes, ev.bytes);
+      t.cars = Math.max(1, Math.min(4, Math.ceil(t.bytes / 650)));
+    }
+    if (type === 'route') {
+      t.track = ev.track || 'normal';
+      t.delayMs = ev.delay_ms || 0;
+      t.slowBps = ev.slow_bps || 0;
+      t.phase = 'track';
+      t.dist = 0;
+      throwSwitch(t.track);
+    } else if (type === 'upstream_tx') {
+      state.upstreamFlash = 0.8;
+    } else if (type === 'delayed') {
+      t.holdTotalMs = ev.delay_ms || state.cfg.latency_ms || 500;
+      t.holdRemainingMs = t.holdTotalMs;
+      t.phase = 'hold';
+    } else if (type === 'upstream_rx') {
+      t.status = ev.status || 200;
+      state.upstreamFlash = 1.0;
+    } else if (type === 'complete') {
+      t.status = ev.status || t.status || 200;
+      t.totalMs = ev.total_ms || 0;
+      if (t.totalMs >= 0) {
+        state.samplesMs.push(t.totalMs);
+        if (state.samplesMs.length > 60) state.samplesMs.shift();
+      }
+      t.holdRemainingMs = 0;
+      if (t.phase === 'hold') t.phase = 'track';
+      t.doneEmitted = true;
+      pushTape({
+        id: t.id, method: t.method, path: t.path, track: t.track,
+        label: t.track === 'normal' ? String(t.status) : t.track,
+        meta: `${t.totalMs}ms · ${t.bytes}B`,
+      });
+    } else if (type === 'dropped') {
+      t.track = 'drop';
+      t.phase = 'track';
+      t.fadeOut = true;
+      throwSwitch('drop');
+      pushTape({
+        id: t.id, method: t.method, path: t.path, track: 'drop',
+        label: 'DROP', meta: `FIN · ${ev.total_ms || 0}ms`,
+      });
+    } else if (type === 'reset') {
+      t.track = 'reset';
+      t.phase = 'track';
+      t.derailed = true;
+      throwSwitch('reset');
+      state.shake = Math.min(10, state.shake + 6);
+      const endPt = pointAt(POLY.reset, POLY.reset.total * 0.7);
+      spawnSparks(endPt.x, endPt.y, '#f43f5e', 22);
+      pushTape({
+        id: t.id, method: t.method, path: t.path, track: 'reset',
+        label: 'RST', meta: `SO_LINGER · ${ev.total_ms || 0}ms`,
+      });
+    } else if (type === 'error') {
+      t.track = 'reset';
+      t.derailed = true;
+      pushTape({
+        id: t.id, method: t.method, path: t.path, track: 'reset',
+        label: '502', meta: 'upstream err',
+      });
+    }
+  }
+
+  // ---- Standalone demo simulation ----
+  function spawnDemoTrain() {
+    const pick = DEMO_ROUTES[Math.floor(Math.random() * DEMO_ROUTES.length)];
+    const id = state.nextDemoId++;
+    state.stats.total++;
+    const roll = Math.random() * 100;
+    const c = state.cfg;
+    const path = pick[1];
+    const matches = !c.match_prefix || path.startsWith(c.match_prefix);
+    let track = 'normal', delayMs = 0, slowBps = 0;
+    if (matches) {
+      if (c.reset_pct > 0 && roll < c.reset_pct) {
+        track = 'reset';
+      } else if (c.drop_pct > 0 && roll < c.reset_pct + c.drop_pct) {
+        track = 'drop';
+      } else {
+        const jit = c.jitter_ms > 0 ? Math.round((Math.random() * 2 - 1) * c.jitter_ms) : 0;
+        delayMs = Math.max(0, c.latency_ms + jit);
+        if (c.slow_bps > 0) {
+          track = 'slow';
+          slowBps = c.slow_bps;
+        } else if (delayMs > 0) {
+          track = 'latency';
+        }
+      }
+    }
+    const t = createTrain({
+      id, method: pick[0], path, bytes: pick[2],
+      track, delay_ms: delayMs, slow_bps: slowBps, status: 200,
+    }, true);
+    t.phase = c.paused ? 'queued' : 'entry';
+    renderStats();
+  }
+
+  // ---- Control API sync ----
+  function pushConfigLive() {
+    if (state.mode !== 'live') return;
+    clearTimeout(state.cfgSendTimer);
+    state.cfgSendTimer = setTimeout(() => {
+      fetch('/api/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(state.cfg),
+      }).catch(() => {});
+    }, 65);
+  }
+
+  function applyPreset(name) {
+    const presets = {
+      clear: { latency_ms: 0, jitter_ms: 0, drop_pct: 0, reset_pct: 0, slow_bps: 0, paused: false },
+      lag:   { latency_ms: 500, jitter_ms: 80, drop_pct: 0, reset_pct: 0, slow_bps: 0, paused: false },
+      slow:  { latency_ms: 0, jitter_ms: 0, drop_pct: 0, reset_pct: 0, slow_bps: 240, paused: false },
+      flaky: { latency_ms: 250, jitter_ms: 120, drop_pct: 15, reset_pct: 15, slow_bps: 0, paused: false },
+      storm: { latency_ms: 600, jitter_ms: 300, drop_pct: 30, reset_pct: 35, slow_bps: 180, paused: false },
+    };
+    if (!presets[name]) return;
+    state.cfg = { ...presets[name], match_prefix: state.cfg.match_prefix || '' };
+    renderControls();
+    pushConfigLive();
+    if (state.mode === 'demo' && name !== 'clear') {
+      for (let i = 0; i < 4; i++) setTimeout(spawnDemoTrain, i * 160);
+    }
+  }
+
+  function connectLive() {
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    setBadge('connecting');
+    const es = new EventSource('/api/events');
+    state.sse = es;
+    let opened = false;
+    const timeout = setTimeout(() => {
+      if (!opened && state.mode === 'connecting') {
+        es.close(); state.sse = null;
+        setBadge('demo');
+      }
+    }, 2200);
+    es.onopen = () => { opened = true; clearTimeout(timeout); setBadge('live'); };
+    for (const evName of ['state', 'config', 'stats', 'accept', 'route', 'upstream_tx', 'delayed', 'upstream_rx', 'complete', 'dropped', 'reset', 'error']) {
+      es.addEventListener(evName, msg => {
+        try { handleLiveEvent(evName, JSON.parse(msg.data)); } catch (_) {}
+      });
+    }
+    es.onerror = () => {
+      clearTimeout(timeout);
+      if (!opened) {
+        es.close(); state.sse = null;
+        setBadge('demo');
+      } else {
+        modeBadge.className = 'badge off';
+        modeBadge.innerHTML = '<span class="badge-dot"></span>RETRY';
+      }
+    };
+  }
+
+  // ---- Wire UI events ----
+  function bindSlider(el, key, after) {
+    el.addEventListener('input', () => {
+      state.cfg[key] = Number(el.value);
+      if (after) after();
+      renderControls();
+      pushConfigLive();
+    });
+  }
+  bindSlider(slLatency, 'latency_ms');
+  bindSlider(slJitter, 'jitter_ms');
+  bindSlider(slSlow, 'slow_bps');
+  bindSlider(slDrop, 'drop_pct');
+  bindSlider(slReset, 'reset_pct');
+
+  document.querySelectorAll('[data-preset]').forEach(b => {
+    b.addEventListener('click', () => applyPreset(b.dataset.preset));
+  });
+
+  function applyMatchPrefix(val) {
+    const clean = (val || '').trim();
+    if (clean && !clean.startsWith('/')) {
+      matchHint.textContent = 'Prefix must be empty or start with /';
+      return;
+    }
+    state.cfg.match_prefix = clean;
+    renderControls();
+    pushConfigLive();
+  }
+  document.querySelectorAll('[data-match]').forEach(ch => {
+    ch.addEventListener('click', () => applyMatchPrefix(ch.dataset.match));
+  });
+  inMatchPrefix.addEventListener('change', () => applyMatchPrefix(inMatchPrefix.value));
+  inMatchPrefix.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { applyMatchPrefix(inMatchPrefix.value); inMatchPrefix.blur(); }
+  });
+
+  btnCopyReplay.addEventListener('click', () => {
+    const txt = tapeDetailCmd.textContent;
+    if (navigator.clipboard && txt) navigator.clipboard.writeText(txt).catch(() => {});
+    btnCopyReplay.textContent = 'Copied!';
+    setTimeout(() => { btnCopyReplay.textContent = 'Copy curl'; }, 1000);
+  });
+
+  btnPause.addEventListener('click', () => {
+    state.cfg.paused = !state.cfg.paused;
+    renderControls();
+    pushConfigLive();
+  });
+
+  btnBurst.addEventListener('click', () => {
+    if (state.mode === 'live') {
+      fetch('/api/state').then(r => r.json()).then(d => handleLiveEvent('state', d)).catch(() => {});
+      return;
+    }
+    for (let i = 0; i < 8; i++) setTimeout(spawnDemoTrain, i * 240);
+  });
+
+  btnAuto.addEventListener('click', () => {
+    state.autoDemo = !state.autoDemo;
+    btnAuto.textContent = state.autoDemo ? 'Auto: ON' : 'Auto: OFF';
+    btnAuto.className = state.autoDemo ? 'btn active-ok' : 'btn';
+  });
+
+  btnMode.addEventListener('click', () => {
+    if (state.mode === 'live') {
+      if (state.sse) { state.sse.close(); state.sse = null; }
+      state.trains.clear();
+      setBadge('demo');
+    } else {
+      state.trains.clear();
+      connectLive();
+    }
+  });
+
+  btnResetStats.addEventListener('click', () => {
+    state.stats = { total: 0, ok: 0, delayed: 0, slowed: 0, dropped: 0, reset: 0, errors: 0, active: 0, queued: 0 };
+    state.samplesMs = [];
+    state.tape = [];
+    state.selectedTapeId = null;
+    tapeEl.replaceChildren();
+    tapeDetail.className = 'tape-detail';
+    tapeStatus.textContent = '0 events · click row to replay';
+    renderStats();
+    if (state.mode === 'live') {
+      fetch('/api/reset-stats', { method: 'POST' }).catch(() => {});
+    }
+  });
+
+  btnCopyCurl.addEventListener('click', () => {
+    const txt = curlLine.textContent;
+    if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
+    btnCopyCurl.textContent = 'Copied!';
+    setTimeout(() => { btnCopyCurl.textContent = 'Copy'; }, 1000);
+  });
+
+  // Canvas hit-testing: tap a train to inspect, or tap a track region to toggle preset
+  canvas.addEventListener('click', e => {
+    const rect = canvas.getBoundingClientRect();
+    const lx = ((e.clientX - rect.left) / rect.width) * VW;
+    const ly = ((e.clientY - rect.top) / rect.height) * VH;
+    let best = null, bestD = 34;
+    for (const t of state.trains.values()) {
+      const d = Math.hypot(lx - t.x, ly - t.y);
+      if (d < bestD) { best = t; bestD = d; }
+    }
+    if (best) {
+      state.selectedTrain = best.id;
+      return;
+    }
+    state.selectedTrain = null;
+    // Quick track-area shortcuts on tap
+    if (lx > 360 && lx < 710) {
+      if (ly < 105) {
+        state.cfg.reset_pct = state.cfg.reset_pct >= 50 ? 0 : 100;
+      } else if (ly < 210) {
+        state.cfg.latency_ms = state.cfg.latency_ms >= 300 ? 0 : 500;
+      } else if (ly > 455) {
+        state.cfg.drop_pct = state.cfg.drop_pct >= 50 ? 0 : 100;
+      } else if (ly > 365) {
+        state.cfg.slow_bps = state.cfg.slow_bps > 0 ? 0 : 240;
+      } else {
+        state.cfg.latency_ms = 0; state.cfg.slow_bps = 0;
+        state.cfg.drop_pct = 0; state.cfg.reset_pct = 0;
+      }
+      renderControls();
+      pushConfigLive();
+    }
+  });
+
+  // ---- Simulation step ----
+  function stepSim(dt) {
+    // Smooth switch animation
+    state.switchAngle += (state.switchTarget - state.switchAngle) * Math.min(1, dt * 14);
+    state.lastTrackFlash = Math.max(0, state.lastTrackFlash - dt * 1.4);
+    state.upstreamFlash = Math.max(0, state.upstreamFlash - dt * 2.2);
+    state.shake = Math.max(0, state.shake - dt * 28);
+
+    // Auto traffic in demo mode
+    if (state.mode === 'demo' && state.autoDemo) {
+      state.demoTimer -= dt;
+      if (state.demoTimer <= 0) {
+        spawnDemoTrain();
+        state.demoTimer = 0.62 + Math.random() * 0.45;
+      }
+    }
+
+    // Collect queued trains so they stack bumper-to-bumper nicely
+    let queueSlot = 0;
+    const toRemove = [];
+    for (const t of state.trains.values()) {
+      t.steamTimer -= dt;
+      if (t.phase === 'queued') {
+        const targetX = Math.max(20, QUEUE_X - 24 - queueSlot * 56);
+        queueSlot++;
+        t.x += (targetX - t.x) * Math.min(1, dt * 8);
+        t.y += (MAIN_Y - t.y) * Math.min(1, dt * 8);
+        t.ang = 0;
+        if (!state.cfg.paused) {
+          if (t.simulated) {
+            t.phase = 'entry';
+            t.dist = Math.max(0, targetX + 30);
+          } else {
+            t.phase = 'track';
+          }
+        }
+        continue;
+      }
+
+      if (t.phase === 'entry') {
+        const p = POLY.entry;
+        t.dist += 275 * dt;
+        const pt = pointAt(p, t.dist);
+        t.x = pt.x; t.y = pt.y; t.ang = pt.ang;
+        if (t.dist >= p.total) {
+          t.phase = 'track';
+          t.dist = 0;
+          throwSwitch(t.track);
+          if (t.simulated) {
+            if (t.track === 'latency') {
+              t.holdTotalMs = t.delayMs || 500;
+              t.holdRemainingMs = t.holdTotalMs;
+              state.stats.delayed++;
+            } else if (t.track === 'slow') {
+              state.stats.slowed++;
+            } else if (t.track === 'drop') {
+              t.fadeOut = true;
+            } else if (t.track === 'reset') {
+              t.derailed = true;
+            }
+          }
+        }
+        continue;
+      }
+
+      const poly = POLY[t.track] || POLY.normal;
+      if (t.phase === 'hold') {
+        const holdDist = poly.total * 0.44;
+        t.dist += (holdDist - t.dist) * Math.min(1, dt * 8);
+        const pt = pointAt(poly, t.dist);
+        t.x = pt.x; t.y = pt.y; t.ang = pt.ang;
+        t.holdRemainingMs = Math.max(0, t.holdRemainingMs - dt * 1000);
+        if (t.steamTimer <= 0) {
+          spawnSteam(t.x - 4, t.y - 11, 'rgba(245,158,11,0.42)');
+          t.steamTimer = 0.25;
+        }
+        if (t.holdRemainingMs <= 0) {
+          t.phase = 'track';
+        }
+        continue;
+      }
+
+      // Moving along assigned track
+      let spd = 310;
+      if (t.track === 'latency') {
+        spd = 265;
+        if (t.holdRemainingMs > 0 && t.dist >= poly.total * 0.42) {
+          t.phase = 'hold';
+          continue;
+        }
+      } else if (t.track === 'slow') {
+        const factor = Math.max(0.14, Math.min(0.65, (t.slowBps || 240) / 900));
+        spd = 230 * factor;
+        if (t.steamTimer <= 0) {
+          spawnSteam(t.x, t.y - 10, 'rgba(56,189,248,0.4)');
+          t.steamTimer = 0.18;
+        }
+      } else if (t.track === 'drop') {
+        spd = 175;
+        if (t.dist > poly.total * 0.55) {
+          t.opacity = Math.max(0, 1 - (t.dist - poly.total * 0.55) / (poly.total * 0.4));
+        }
+      } else if (t.track === 'reset') {
+        spd = 290;
+      } else {
+        if (t.steamTimer <= 0) {
+          spawnSteam(t.x - 6, t.y - 9, 'rgba(226,232,240,0.3)');
+          t.steamTimer = 0.14;
+        }
+      }
+
+      t.dist += spd * dt;
+      const pt = pointAt(poly, t.dist);
+      t.x = pt.x; t.y = pt.y; t.ang = pt.ang;
+
+      if (t.track === 'reset' && t.dist >= poly.total * 0.72 && !t.doneEmitted) {
+        t.doneEmitted = true;
+        spawnSparks(t.x, t.y, '#f43f5e', 26);
+        state.shake = Math.min(11, state.shake + 7);
+        if (t.simulated) {
+          state.stats.reset++;
+          pushTape({
+            id: t.id, method: t.method, path: t.path, track: 'reset',
+            label: 'RST', meta: 'TCP RST · SO_LINGER',
+          });
+          renderStats();
+        }
+        toRemove.push(t.id);
+      } else if (t.track === 'drop' && t.dist >= poly.total * 0.96) {
+        if (t.simulated && !t.doneEmitted) {
+          t.doneEmitted = true;
+          state.stats.dropped++;
+          pushTape({
+            id: t.id, method: t.method, path: t.path, track: 'drop',
+            label: 'DROP', meta: 'silent FIN',
+          });
+          renderStats();
+        }
+        toRemove.push(t.id);
+      } else if (t.dist >= poly.total) {
+        state.upstreamFlash = 1.0;
+        if (t.simulated && !t.doneEmitted) {
+          t.doneEmitted = true;
+          state.stats.ok++;
+          const base = 18 + Math.round(Math.random() * 24);
+          const extraSlow = t.track === 'slow' ? Math.round((t.bytes / Math.max(80, t.slowBps)) * 1000) : 0;
+          const totalMs = base + t.delayMs + extraSlow;
+          state.samplesMs.push(totalMs);
+          if (state.samplesMs.length > 60) state.samplesMs.shift();
+          pushTape({
+            id: t.id, method: t.method, path: t.path, track: t.track,
+            label: t.track === 'normal' ? '200' : t.track,
+            meta: `${totalMs}ms · ${t.bytes}B`,
+          });
+          renderStats();
+        }
+        toRemove.push(t.id);
+      }
+    }
+    for (const id of toRemove) {
+      if (state.selectedTrain === id) state.selectedTrain = null;
+      state.trains.delete(id);
+    }
+
+    // Update particles
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { state.particles.splice(i, 1); continue; }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.kind === 'spark') p.vy += 380 * dt;
+      if (p.kind === 'steam') p.r += 7 * dt;
+    }
+    for (let i = state.ringEffects.length - 1; i >= 0; i--) {
+      const rg = state.ringEffects[i];
+      rg.life -= dt;
+      if (rg.life <= 0) { state.ringEffects.splice(i, 1); continue; }
+      rg.r += 95 * dt;
+    }
+
+    // Update inspector tooltip
+    if (state.selectedTrain != null) {
+      const sel = state.trains.get(state.selectedTrain);
+      if (sel) {
+        trainTip.className = 'train-tip show';
+        trainTip.textContent = `#${sel.id} ${sel.method} ${sel.path} | track=${sel.track} | ${sel.bytes}B${sel.holdRemainingMs > 0 ? ` | hold=${Math.round(sel.holdRemainingMs)}ms` : ''}${sel.slowBps ? ` | ${sel.slowBps}B/s` : ''}`;
+      } else {
+        trainTip.className = 'train-tip';
+        state.selectedTrain = null;
+      }
+    } else {
+      trainTip.className = 'train-tip';
+    }
+  }
+
+  // ---- Canvas drawing ----
+  function drawSleeperTrack(poly, railColor, glow, active) {
+    // Ballast bed
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    poly.pts.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y));
+    ctx.strokeStyle = 'rgba(26, 35, 48, 0.92)';
+    ctx.lineWidth = 26;
+    ctx.stroke();
+
+    // Wooden/concrete sleepers along polyline
+    ctx.strokeStyle = active ? '#34445a' : '#253142';
+    ctx.lineWidth = 3.2;
+    for (let d = 8; d < poly.total - 6; d += 14) {
+      const pt = pointAt(poly, d);
+      const nx = -Math.sin(pt.ang) * 9.5;
+      const ny = Math.cos(pt.ang) * 9.5;
+      ctx.beginPath();
+      ctx.moveTo(pt.x - nx, pt.y - ny);
+      ctx.lineTo(pt.x + nx, pt.y + ny);
+      ctx.stroke();
+    }
+
+    // Dual steel rails
+    for (const off of [-5.2, 5.2]) {
+      ctx.beginPath();
+      for (let d = 0; d <= poly.total; d += 12) {
+        const pt = pointAt(poly, d);
+        const rx = pt.x - Math.sin(pt.ang) * off;
+        const ry = pt.y + Math.cos(pt.ang) * off;
+        if (d === 0) ctx.moveTo(rx, ry); else ctx.lineTo(rx, ry);
+      }
+      const end = pointAt(poly, poly.total);
+      ctx.lineTo(end.x - Math.sin(end.ang) * off, end.y + Math.cos(end.ang) * off);
+      ctx.strokeStyle = active ? railColor : '#53657c';
+      ctx.lineWidth = active ? 2.4 : 1.9;
+      if (glow > 0) {
+        ctx.shadowColor = railColor;
+        ctx.shadowBlur = 10 * glow;
+      }
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+    ctx.restore();
+  }
+
+  function drawSignalLamp(x, y, color, lit, label) {
+    ctx.save();
+    // Housing
+    ctx.fillStyle = '#0f1722';
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(x - 10, y - 10, 20, 20, 6);
+    ctx.fill();
+    ctx.stroke();
+    // Lamp glow
+    if (lit) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 16;
+    }
+    ctx.fillStyle = lit ? color : '#273446';
+    ctx.beginPath();
+    ctx.arc(x, y, 5.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    if (label) {
+      ctx.font = '700 10px ui-monospace, Menlo, monospace';
+      ctx.fillStyle = lit ? color : '#64748b';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, x, y + 21);
+    }
+    ctx.restore();
+  }
+
+  function drawTrackBadge(x, y, title, sub, color, active) {
+    ctx.save();
+    ctx.font = '700 11px ui-monospace, Menlo, monospace';
+    const w = Math.max(108, ctx.measureText(title).width + 26, ctx.measureText(sub).width + 20);
+    ctx.fillStyle = active ? 'rgba(15, 23, 34, 0.94)' : 'rgba(12, 17, 24, 0.85)';
+    ctx.strokeStyle = active ? color : '#283649';
+    ctx.lineWidth = active ? 1.8 : 1.1;
+    ctx.beginPath();
+    ctx.roundRect(x - w / 2, y - 17, w, 34, 8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = active ? color : '#cbd5e1';
+    ctx.textAlign = 'center';
+    ctx.fillText(title, x, y - 2);
+    ctx.font = '500 9.5px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = '#8fa1b5';
+    ctx.fillText(sub, x, y + 11);
+    ctx.restore();
+  }
+
+  function drawBufferStop(x, y, color, label) {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.fillRect(x - 3, y - 14, 7, 28);
+    ctx.strokeStyle = '#0b1016';
+    ctx.lineWidth = 2;
+    for (let yy = -12; yy < 12; yy += 8) {
+      ctx.beginPath(); ctx.moveTo(x - 3, y + yy); ctx.lineTo(x + 4, y + yy + 4); ctx.stroke();
+    }
+    ctx.font = '700 10px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = color;
+    ctx.textAlign = 'left';
+    ctx.fillText(label, x + 10, y + 4);
+    ctx.restore();
+  }
+
+  function drawTrain(t) {
+    ctx.save();
+    ctx.globalAlpha = t.opacity;
+    const mc = METHOD_COLOR[t.method] || '#38bdf8';
+    const tc = TRACK_COLOR[t.track] || '#34d399';
+    const selected = state.selectedTrain === t.id;
+
+    // Draw trailing boxcars behind locomotive along the track polyline
+    const poly = (t.phase === 'entry' || t.phase === 'queued') ? POLY.entry : (POLY[t.track] || POLY.normal);
+    if (t.phase !== 'queued') {
+      for (let c = t.cars; c >= 1; c--) {
+        const cd = t.dist - c * 22;
+        if (cd < 0) continue;
+        const cp = pointAt(poly, cd);
+        ctx.save();
+        ctx.translate(cp.x, cp.y);
+        ctx.rotate(cp.ang);
+        ctx.fillStyle = '#182230';
+        ctx.strokeStyle = mc;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(-9, -6.5, 18, 13, 3);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,0.14)';
+        ctx.fillRect(-5, -3.5, 10, 2);
+        ctx.restore();
+      }
+    }
+
+    // Locomotive
+    ctx.translate(t.x, t.y);
+    ctx.rotate(t.ang);
+
+    // Headlamp cone
+    const cone = ctx.createLinearGradient(10, 0, 46, 0);
+    cone.addColorStop(0, t.track === 'reset' ? 'rgba(244,63,94,0.38)' : 'rgba(254,240,138,0.28)');
+    cone.addColorStop(1, 'rgba(254,240,138,0)');
+    ctx.fillStyle = cone;
+    ctx.beginPath();
+    ctx.moveTo(10, -3); ctx.lineTo(48, -14); ctx.lineTo(48, 14); ctx.lineTo(10, 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // Body shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.beginPath();
+    ctx.roundRect(-13, -7, 27, 17, 4);
+    ctx.fill();
+
+    // Loco hull
+    ctx.fillStyle = selected ? '#f8fafc' : tc;
+    ctx.strokeStyle = '#0b1016';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(-14, -8.5, 28, 17, 5);
+    ctx.fill(); ctx.stroke();
+
+    // Cab stripe & windshield
+    ctx.fillStyle = '#0b1016';
+    ctx.fillRect(3, -5.5, 6, 11);
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.fillRect(11, -3, 2.5, 6);
+
+    // Method badge above locomotive
+    ctx.rotate(-t.ang);
+    ctx.font = '700 9.5px ui-monospace, Menlo, monospace';
+    ctx.textAlign = 'center';
+    const label = t.holdRemainingMs > 0
+      ? `${Math.ceil(t.holdRemainingMs)}ms`
+      : t.method;
+    const lw = ctx.measureText(label).width + 8;
+    ctx.fillStyle = 'rgba(11,16,22,0.86)';
+    ctx.strokeStyle = t.holdRemainingMs > 0 ? '#f59e0b' : mc;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(-lw / 2, -26, lw, 14, 4);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = t.holdRemainingMs > 0 ? '#fde68a' : '#e2e8f0';
+    ctx.fillText(label, 0, -16);
+    ctx.restore();
+  }
+
+  function renderYard() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = canvas.clientWidth || 960;
+    const cssH = canvas.clientHeight || 540;
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    // Fit logical 1000x560 neatly with preserveAspectRatio
+    const scale = Math.min(cssW / VW, cssH / VH);
+    const ox = (cssW - VW * scale) / 2;
+    const oy = (cssH - VH * scale) / 2;
+
+    // Full backdrop
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, cssH);
+    bgGrad.addColorStop(0, '#090e14');
+    bgGrad.addColorStop(1, '#0e151e');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    // Subtle engineering grid
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.045)';
+    ctx.lineWidth = 1;
+    const gs = 32 * scale;
+    for (let x = ox % gs; x < cssW; x += gs) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, cssH); ctx.stroke(); }
+    for (let y = oy % gs; y < cssH; y += gs) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cssW, y); ctx.stroke(); }
+
+    // Camera micro-shake on TCP RST
+    const sx = state.shake > 0 ? (Math.random() - 0.5) * state.shake : 0;
+    const sy = state.shake > 0 ? (Math.random() - 0.5) * state.shake : 0;
+    ctx.translate(ox + sx * scale, oy + sy * scale);
+    ctx.scale(scale, scale);
+
+    // Determine which tracks are armed
+    const latActive = state.cfg.latency_ms > 0;
+    const slowActive = state.cfg.slow_bps > 0;
+    const dropActive = state.cfg.drop_pct > 0;
+    const rstActive = state.cfg.reset_pct > 0;
+
+    // Draw tracks back-to-front
+    drawSleeperTrack(POLY.drop, TRACK_COLOR.drop, state.lastTrack === 'drop' ? state.lastTrackFlash : 0, dropActive || state.lastTrack === 'drop');
+    drawSleeperTrack(POLY.reset, TRACK_COLOR.reset, state.lastTrack === 'reset' ? state.lastTrackFlash : 0, rstActive || state.lastTrack === 'reset');
+    drawSleeperTrack(POLY.slow, TRACK_COLOR.slow, state.lastTrack === 'slow' ? state.lastTrackFlash : 0, slowActive || state.lastTrack === 'slow');
+    drawSleeperTrack(POLY.latency, TRACK_COLOR.latency, state.lastTrack === 'latency' ? state.lastTrackFlash : 0, latActive || state.lastTrack === 'latency');
+    drawSleeperTrack(POLY.normal, TRACK_COLOR.normal, state.lastTrack === 'normal' ? state.lastTrackFlash : 0, true);
+    drawSleeperTrack(POLY.entry, '#34d399', 0.25, true);
+
+    // Buffer stops
+    drawBufferStop(612, 66, '#f43f5e', 'TCP RST');
+    drawBufferStop(612, 504, '#94a3b8', 'DROP / FIN');
+
+    // Track info badges
+    drawTrackBadge(558, 198, `LATENCY LOOP`, state.cfg.latency_ms > 0 ? `+${state.cfg.latency_ms}ms ±${state.cfg.jitter_ms}ms` : 'tap to toggle 500ms', '#f59e0b', latActive);
+    drawTrackBadge(550, 456, `SLOW FREIGHT`, state.cfg.slow_bps > 0 ? `${state.cfg.slow_bps} B/s drip` : 'tap to toggle 240 B/s', '#38bdf8', slowActive);
+    drawTrackBadge(548, 248, 'EXPRESS MAINLINE', state.cfg.match_prefix ? `bypass != ${state.cfg.match_prefix}` : 'pass-through · low latency', '#34d399', !latActive && !slowActive || !!state.cfg.match_prefix);
+
+    // Client entrance & Queue yard canopy
+    ctx.fillStyle = '#111a26';
+    ctx.strokeStyle = '#2d3f56';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.roundRect(14, 212, 106, 44, 9); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#e2e8f0'; ctx.font = '700 11px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center';
+    ctx.fillText('CLIENT IN', 67, 231);
+    ctx.fillStyle = '#8fa1b5'; ctx.font = '500 9.5px ui-monospace, Menlo, monospace';
+    ctx.fillText(state.mode === 'live' ? state.listen : 'demo traffic', 67, 245);
+
+    // Upstream station canopy
+    ctx.fillStyle = '#111a26';
+    ctx.strokeStyle = state.upstreamFlash > 0.1 ? '#34d399' : '#2d3f56';
+    ctx.lineWidth = state.upstreamFlash > 0.1 ? 2.4 : 1.6;
+    if (state.upstreamFlash > 0.1) {
+      ctx.shadowColor = '#34d399';
+      ctx.shadowBlur = 14 * state.upstreamFlash;
+    }
+    ctx.beginPath(); ctx.roundRect(844, 210, 140, 48, 10); ctx.fill(); ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = '#34d399'; ctx.font = '700 11px ui-monospace, Menlo, monospace';
+    ctx.fillText('UPSTREAM', 914, 230);
+    ctx.fillStyle = '#cbd5e1'; ctx.font = '500 9.5px ui-monospace, Menlo, monospace';
+    ctx.fillText(state.mode === 'live' ? state.upstream : '127.0.0.1:9000 (sim)', 914, 246);
+
+    // Interlocking Switch housing & animated frog blade
+    ctx.save();
+    ctx.translate(SWITCH_X, MAIN_Y);
+    ctx.fillStyle = '#0e1621';
+    ctx.strokeStyle = '#3a4e68';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, 22, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.rotate(state.switchAngle);
+    ctx.strokeStyle = TRACK_COLOR[state.lastTrack] || '#34d399';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(-14, 0); ctx.lineTo(18, 0); ctx.stroke();
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath(); ctx.arc(0, 0, 4.5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(11, 16, 22, 0.88)';
+    ctx.strokeStyle = '#283649';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.roundRect(SWITCH_X - 42, MAIN_Y + 26, 84, 17, 5); ctx.fill(); ctx.stroke();
+    ctx.font = '700 9px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = '#a3b3c6';
+    ctx.textAlign = 'center';
+    ctx.fillText('SWITCH FROG', SWITCH_X, MAIN_Y + 38);
+    ctx.restore();
+
+    // Signals (clear of curved rails)
+    drawSignalLamp(QUEUE_X + 20, MAIN_Y - 46, state.cfg.paused ? '#f43f5e' : '#34d399', true, state.cfg.paused ? 'HOLD' : 'OPEN');
+    drawSignalLamp(468, 192, '#f59e0b', latActive, 'LAG');
+    drawSignalLamp(468, 378, '#38bdf8', slowActive, 'SLOW');
+    drawSignalLamp(368, 72, '#f43f5e', rstActive, 'RST');
+    drawSignalLamp(372, 492, '#94a3b8', dropActive, 'FIN');
+
+    // Trains
+    for (const t of state.trains.values()) {
+      drawTrain(t);
+    }
+
+    // Ring bursts & particles
+    for (const rg of state.ringEffects) {
+      const a = Math.max(0, rg.life / rg.maxLife);
+      ctx.save();
+      ctx.strokeStyle = rg.color;
+      ctx.globalAlpha = a;
+      ctx.lineWidth = 2.6 * a;
+      ctx.beginPath(); ctx.arc(rg.x, rg.y, rg.r, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
+    for (const p of state.particles) {
+      const a = Math.max(0, p.life / p.maxLife);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.fillStyle = p.color;
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    // Pause banner
+    if (state.cfg.paused) {
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.16)';
+      ctx.strokeStyle = 'rgba(244, 63, 94, 0.7)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.roundRect(126, 150, 152, 32, 8); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#fecdd3'; ctx.font = '700 11px ui-monospace, Menlo, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('MASTER STOP · QUEUED', 202, 170);
+    }
+
+    ctx.restore();
+  }
+
+  let lastTs = performance.now();
+  function frame(ts) {
+    const dt = Math.min(0.05, Math.max(0.001, (ts - lastTs) / 1000));
+    lastTs = ts;
+    stepSim(dt);
+    renderYard();
+    requestAnimationFrame(frame);
+  }
+
+  // Seed a lively initial showcase scene for standalone demo mode (works on first frame too!)
+  function seedDemoScene(presetName, matchPref) {
+    if (presetName) {
+      applyPreset(presetName);
+    } else {
+      state.cfg = { latency_ms: 480, jitter_ms: 80, slow_bps: 240, drop_pct: 15, reset_pct: 15, paused: false, match_prefix: matchPref != null ? matchPref : '/api' };
+      renderControls();
+    }
+    const items = [
+      { id: state.nextDemoId++, method: 'GET', path: '/health', bytes: 220, track: 'normal', phase: 'track', frac: 0.62, status: 200 },
+      { id: state.nextDemoId++, method: 'POST', path: '/api/orders', bytes: 980, track: 'latency', phase: 'hold', frac: 0.44, delay_ms: 480, holdRemainingMs: 310, status: 200 },
+      { id: state.nextDemoId++, method: 'GET', path: '/api/metrics', bytes: 2400, track: 'slow', phase: 'track', frac: 0.46, slow_bps: 240, status: 200 },
+      { id: state.nextDemoId++, method: 'DELETE', path: '/api/sessions/9f', bytes: 320, track: 'drop', phase: 'track', frac: 0.54, fadeOut: true, status: 0 },
+      { id: state.nextDemoId++, method: 'PUT', path: '/api/cart', bytes: 640, track: 'reset', phase: 'track', frac: 0.50, derailed: true, status: 0 },
+      { id: state.nextDemoId++, method: 'GET', path: '/health', bytes: 180, track: 'normal', phase: 'entry', frac: 0.42, status: 200 },
+    ];
+    state.stats.total = 14;
+    state.stats.ok = 4;
+    state.stats.delayed = 3;
+    state.stats.slowed = 2;
+    state.stats.dropped = 2;
+    state.stats.reset = 2;
+    state.samplesMs = [1, 2, 18, 24, 488, 512, 1140];
+    for (const it of items) {
+      const t = createTrain(it, true);
+      t.phase = it.phase;
+      t.holdRemainingMs = it.holdRemainingMs || 0;
+      t.holdTotalMs = it.delay_ms || 0;
+      t.fadeOut = !!it.fadeOut;
+      t.derailed = !!it.derailed;
+      const poly = t.phase === 'entry' ? POLY.entry : (POLY[t.track] || POLY.normal);
+      t.dist = poly.total * it.frac;
+      const pt = pointAt(poly, t.dist);
+      t.x = pt.x; t.y = pt.y; t.ang = pt.ang;
+    }
+    const rstPt = pointAt(POLY.reset, POLY.reset.total * 0.72);
+    spawnSparks(rstPt.x, rstPt.y, '#f43f5e', 18);
+    throwSwitch('latency');
+    state.tape = [
+      { id: 13, method: 'PUT', path: '/api/cart', track: 'reset', label: 'RST', meta: 'TCP RST · SO_LINGER' },
+      { id: 12, method: 'DELETE', path: '/api/sessions/9f', track: 'drop', label: 'DROP', meta: 'silent FIN' },
+      { id: 11, method: 'POST', path: '/api/orders', track: 'latency', label: 'latency', meta: '512ms · 980B' },
+      { id: 10, method: 'GET', path: '/health', track: 'normal', label: '200', meta: '1ms · 220B' },
+    ];
+    state.selectedTapeId = 11;
+    renderTape();
+    renderStats();
+  }
+
+  // Boot
+  renderControls();
+  renderStats();
+  if (forceDemo) {
+    setBadge('demo');
+    const urlPreset = params.get('preset');
+    const urlMatch = params.get('match');
+    seedDemoScene(urlPreset || null, urlMatch);
+  } else {
+    connectLive();
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
