@@ -50,6 +50,7 @@ pub struct AppConfig {
     pub ui: Endpoint,
     pub seed: u64,
     pub max_conns: u64,
+    pub match_prefix: str,
     pub chaos: ChaosConfig,
     pub show_help: bool,
     pub demo_hint: bool,
@@ -63,10 +64,31 @@ pub fn AppConfig.defaults() -> AppConfig {
         ui: Endpoint.localhost(DEFAULT_UI_PORT),
         seed: DEFAULT_SEED,
         max_conns: DEFAULT_MAX_CONNS,
+        match_prefix: "",
         chaos: ChaosConfig {},
         show_help: false,
         demo_hint: false,
     }
+}
+
+pub fn validate_match_prefix(raw: str) -> str fails { ArgError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    if s.len() > 128 {
+        fail ArgError { message: "match_prefix must be <= 128 bytes" }
+    }
+    if s.byte(0) != '/' {
+        fail ArgError { message: "match_prefix must be empty or start with '/'" }
+    }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 33 || ch > 126 {
+            fail ArgError { message: "match_prefix must contain printable non-space ASCII only" }
+        }
+    }
+    s
 }
 
 pub struct ArgError {
@@ -203,6 +225,10 @@ pub fn parse_args(args: Vec<str>) -> AppConfig fails { ArgError } {
             if i + 1 >= args.len() { fail ArgError { message: "--seed requires u64" } }
             cfg.seed = parse_bounded_u64("--seed", args[i + 1], std.u64.MAX)?
             i += 2
+        } else if a == "--match" {
+            if i + 1 >= args.len() { fail ArgError { message: "--match requires a path prefix (e.g. /api)" } }
+            cfg.match_prefix = validate_match_prefix(args[i + 1])?
+            i += 2
         } else if a == "--max-conns" {
             if i + 1 >= args.len() { fail ArgError { message: "--max-conns requires 1..4096" } }
             let mc = parse_bounded_u64("--max-conns", args[i + 1], 4096)?
@@ -233,6 +259,7 @@ pub fn usage_text() -> str {
       --drop-pct N          Silent FIN drop probability 0..100 (default: 0)
       --reset-pct N         True TCP RST (SO_LINGER) probability 0..100 (default: 0)
       --slow-bps N          Response bandwidth throttle in bytes/sec (0=off, default: 0)
+      --match PREFIX        Apply chaos only to HTTP paths starting with PREFIX (e.g. /api)
       --paused              Start paused (hold incoming requests in entrance queue)
       --seed N              Deterministic PRNG seed (u64)
       --max-conns N         Maximum concurrent proxied connections (1..4096, default: 256)
@@ -275,4 +302,14 @@ test "parse_args rejects out-of-range drop_pct" {
 test "parse_endpoint formats cleanly" {
     let ep = parse_endpoint("127.0.0.1:8080", false)?
     assert ep.text() == "127.0.0.1:8080"
+}
+
+test "parse_args handles --match and validates prefix" {
+    let args: Vec<str> = ["--match", "/api/orders"]
+    let cfg = parse_args(args)?
+    assert cfg.match_prefix == "/api/orders"
+
+    let bad: Vec<str> = ["--match", "api/no-slash"]
+    let failed = try { let _ = parse_args(bad)?; false } catch { ArgError { .. } => true }
+    assert failed
 }

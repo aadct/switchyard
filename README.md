@@ -15,41 +15,51 @@ A small loopback (`127.0.0.1`) TCP/HTTP chaos proxy written in **Blood `0.0.25`*
     - `drop_pct` — drains incoming request bytes briefly (up to `16 KiB` / `60 ms`), then calls `shutdown_write` + `close()` for a clean **TCP FIN** (`Empty reply from server`, `curl` exit `52`).
     - `reset_pct` — applies `SO_LINGER { l_onoff: 1, l_linger: 0 }` + `close()` for a **true kernel TCP RST** (`Connection reset by peer`, `curl` exit `56`).
     - `paused` — parks incoming connections in the entrance queue until unpaused.
+  - **Per-path route rule (`--match /api` / `"match_prefix"`)**: chaos applies only to matching HTTP path prefixes; non-matching routes (e.g. `/health`) stay on the Express Mainline.
   - Deterministic PRNG (`xorshift64*`) reproducible via `--seed`.
+  - Atomic `POST /api/config` JSON validation (rejects empty/non-object bodies, trailing garbage, bad prefixes, and partial type errors with `400` without mutating active config).
+  - Clean `HTTP/1.1 502 Bad Gateway` on both synchronous and asynchronous (`InProgress` → `connect_finish`) upstream refusal; large/chunked responses keep draining after upstream EOF without truncating or `EPOLLHUP` busy-spinning.
   - Embedded **live web UI + REST API + SSE event stream** (`/`, `/api/state`, `/api/config`, `/api/reset-stats`, `/api/events`) compiled straight into the single binary via `scripts/embed_ui.py`.
-- **Responsive Canvas 2D UI** (`web/index.html`, ~60 KB, zero external CDN dependencies):
+- **Responsive Canvas 2D UI** (`web/index.html`, ~65 KB, zero external CDN dependencies):
+  - **Route Rule** input + quick chips (`All`, `/api`, `/checkout`, `/auth`) and **clickable Interlocking Tape rows** revealing full metadata + copyable `curl` replay command.
   - **Live mode**: connects to `/api/events` SSE and renders real `curl`/HTTP requests and live lever updates.
-  - **Standalone `--demo` mode**: open `web/index.html?demo=1` (or `switchyard_demo.html`) directly in any phone or desktop browser with no backend required.
-  - Tested on desktop (`1280×920`) and portrait phone (`390×844`, `scrollWidth == clientWidth == 390`, 0 console errors).
+  - **Standalone `--demo` mode**: open `web/index.html?demo=1` (or `switchyard_demo.html`) directly in any phone or desktop browser with no backend required (defaults to `match_prefix: "/api"` so `/health` glides straight down Express Mainline while `/api/*` hits chaos spurs).
+  - Tested on desktop (`1280×960`) and portrait phone (`390×844`, `scrollWidth == clientWidth == 390`, 0 console errors).
 
 ## Real measurements (Linux x86-64, Blood `0.0.25`)
 
 | Metric | Measured value |
 |---|---:|
-| Release binary (`switchyard`, incl. 60 KB embedded UI) | **614,624 B (~600 KB)** |
-| Stripped binary | **614,616 B** (release output is already stripped) |
-| Kill-test prototype (no embedded UI/SSE) | **405 KB** |
-| Resident memory (`VmRSS`) under E2E test | **2,580 kB (~2.5 MiB)** |
-| Standalone demo HTML (`web/index.html`) | **60,271 B (~59 KB)** |
-| Unit tests (`blood test`) | **12 / 12 passed** |
-| E2E test suite (`scripts/e2e_test.py`) | **all checks passed** |
+| Release binary (`switchyard`, incl. 65 KB embedded UI) | **619 KB** |
+| Resident memory (`VmRSS`) under E2E test | **2,592 kB (~2.5 MiB)** |
+| Standalone demo HTML (`web/index.html`) | **65 KB** |
+| Unit tests (`blood test`) | **14 / 14 passed** |
+| `blood check` / `blood lint` | **ok / 0 lint findings** |
+| E2E test suite (`scripts/e2e_test.py`) | **all 19 checks passed** |
 
 E2E results from `python3 scripts/e2e_test.py`:
 
 | Check | Result |
 |---|---|
-| `ui_html` | OK (`60,079 B` decoded payload) |
-| `normal_get` | OK (`0.9 ms`) |
-| `curl_normal` | OK |
-| `curl_post` | OK (`POST` body forwarded with `Content-Length`) |
-| `latency_500ms` | OK (`500.6 ms`, once per trip) |
-| `slow_250bps` | OK (`1,348.7 ms` for `338 B`; theoretical `1,352 ms`) |
+| `ui_html` | OK (`66,195 B`) |
+| `normal_get` | OK (`0.8 ms`) |
+| `curl_normal` / `curl_post` | OK (`POST` SHA-256 verified) |
+| `latency_500ms` | OK (`504.7 ms`, once per trip) |
+| `slow_250bps` | OK (`1,357.5 ms` for `338 B`; theoretical `1,352 ms`) |
 | `drop_fin` | OK (`EMPTY_FIN`, `curl` exit `52`, `60.8 ms`) |
 | `reset_tcp_rst` | OK (`TCP_RST`, `curl` exit `56`, `0.2 ms`) |
-| `pause_resume` | OK (held queued, released on resume, `252.0 ms`) |
+| `pause_resume` | OK (held queued, released on resume, `251.8 ms`) |
 | `burst_12x` | OK (`12 / 12` concurrent requests) |
-| `sse_stream` | OK (`20,719 B`, emitted `state`, `route`, `complete`, `dropped`, `reset`, `config`) |
-| `final_stats` | `total=22 ok=18 delayed=1 slowed=1 drop=2 rst=2 err=0` |
+| `chunked_rx` | OK (`220 B` chunked transfer intact) |
+| `large_512k` | OK (`524,288 B` SHA-256 match, `1.8 ms`) |
+| `large_1m` | OK (`1,048,576 B` SHA-256 match, `2.3 ms`) |
+| `post_256k` | OK (`262,134 B` SHA-256 match) |
+| `route_match` | OK (`/health=0.6ms`, `/api/orders=TCP_RST`) |
+| `invalid_cfg` | OK (`5 / 5` rejected with `400`, atomic) |
+| `sse_churn` | OK (`5 -> RST 2 + FIN 1 -> 2` exact `sse_clients`) |
+| `dead_up_502` | OK (`502 Bad Gateway`, `0.2 ms`) |
+| `sse_stream` | OK (`29,772 B`, `state`, `route`, `complete`, `dropped`, `reset`, `config`) |
+| `final_stats` | `total=32 ok=27 delayed=1 slowed=1 drop=2 rst=3 err=0` |
 
 ## Why Canvas 2D instead of `pkg/ui/web`?
 
@@ -79,7 +89,7 @@ However, `ui.web` also expects its JS host/renderer modules (~140 KB across `hos
 - Incoming HTTP requests rewrite `Connection` to `close` per trip (no HTTP keep-alive pipelining).
 - Latency holds and `slow_bps` throttling apply to the **upstream → client response direction**; request body streaming is forwarded straight through.
 - `drop_pct` uses a `60 ms` / `16 KiB` RX drain window before `shutdown_write` + `close()`; if a client sends more unread bytes after closing, Linux TCP can still emit an RST.
-- `blood lint` passes with 3 minor style advisories (`unmarked_copy` on `IoStep`, `manual_for_else` in `find_bytes_from`, `bool_param_flag` on `handle_conn_event`).
+- `blood lint` passes cleanly with **0 findings**.
 
 ## Build & run
 
@@ -109,7 +119,7 @@ curl -i http://127.0.0.1:8080/api/orders
 
 ### Standalone demo (no backend, phone-friendly)
 
-Open `web/index.html?demo=1` in any modern browser. Append `&preset=lag|slow|flaky|storm|clear` to jump straight to a preset.
+Open `web/index.html?demo=1` in any modern browser. Append `&preset=lag|slow|flaky|storm|clear` or `&match=/api` to customize the scene.
 
 ### CLI flags
 
@@ -123,6 +133,7 @@ Open `web/index.html?demo=1` in any modern browser. Append `&preset=lag|slow|fla
 --drop-pct N          Silent FIN drop probability 0..100
 --reset-pct N         True TCP RST (SO_LINGER) probability 0..100
 --slow-bps N          Response throttle in bytes/sec (0 = off)
+--match PREFIX        Apply chaos only to HTTP paths starting with PREFIX (e.g. /api)
 --paused              Start paused (hold incoming requests in queue)
 --seed N              Deterministic PRNG seed (u64)
 --max-conns N         Max concurrent connections (1..4096, default: 256)

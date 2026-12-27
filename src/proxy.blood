@@ -25,6 +25,7 @@ extern service SockFfi {
     fn set_signal(sig: i32, handler: u64) -> u64 = "signal";
 }
 
+@derive(Copy)
 pub enum IoStep {
     Moved { n: u64 }
     Blocked
@@ -122,6 +123,7 @@ pub struct Conn {
     pub req_id: u64,
     pub peer: i32,
     pub connecting: bool,
+    pub is_http: bool,
     pub phase: ClientPhase,
     pub track: Track,
     pub method: str,
@@ -152,6 +154,7 @@ pub fn Conn.new(role: ConnRole, req_id: u64, peer: i32, now_ns: u64) -> Conn {
         req_id: req_id,
         peer: peer,
         connecting: false,
+        is_http: false,
         phase: .AwaitHead,
         track: .Normal,
         method: "TCP",
@@ -260,7 +263,9 @@ pub fn write_state_json(s: ProxyState, now_ns: u64, mut out: std.bytes.Bytes) {
     out.push_u64(s.cfg.chaos.slow_bps)
     out.push_str(",\"paused\":")
     out.push_str(if s.cfg.chaos.paused { "true" } else { "false" })
-    out.push_str("},\"stats\":{\"total\":")
+    out.push_str(",\"match_prefix\":\"")
+    push_json_escaped(mut out, s.cfg.match_prefix)
+    out.push_str("\"},\"stats\":{\"total\":")
     out.push_u64(s.stats.total)
     out.push_str(",\"ok\":")
     out.push_u64(s.stats.ok)
@@ -484,7 +489,8 @@ pub fn flush_conn(mut poll: std.sys.Poller, fd: i32, mut c: Conn, now_ns: u64) -
 }
 
 pub fn connect_and_pair(mut s: ProxyState, mut poll: std.sys.Poller, cfd: i32, move c: Conn, head_len: u64, is_http: bool, now_ns: u64) -> bool needs { std.sys.Poll, std.sys.Net, SockFfi } {
-    let plan = plan_route(mut s.rng, s.cfg.chaos)
+    c.is_http = is_http
+    let plan = plan_route_for_path(mut s.rng, s.cfg.chaos, c.path, s.cfg.match_prefix)
     c.track = plan.track
     c.delay_ms = plan.delay_ms
     c.slow_bps = plan.slow_bps
@@ -551,6 +557,7 @@ pub fn connect_and_pair(mut s: ProxyState, mut poll: std.sys.Poller, cfd: i32, m
 
     let u = Conn.new(.ProxyUpstream, c.req_id, cfd, now_ns)
     u.connecting = in_prog
+    u.is_http = is_http
     u.track = c.track
     u.method = c.method.clone()
     u.path = c.path.clone()
@@ -735,14 +742,23 @@ pub fn handle_ui_request(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, m
         c.want_close = true
     } else if head.method == "POST" && clean_path == "/api/config" {
         let was_paused = s.cfg.chaos.paused
-        let patch_ok = try {
-            apply_config_json(mut s.cfg.chaos, body)?
-            true
+        let patched: Option<(ChaosConfig, str)> = try {
+            .Some(apply_config_patch(s.cfg.chaos, s.cfg.match_prefix, body)?)
         } catch {
-            std.json.Bad { .. } => false,
+            ArgError { message } => {
+                let err_j = std.bytes.Bytes.with_capacity(96)
+                err_j.push_str("{\"error\":\"")
+                push_json_escaped(mut err_j, message)
+                err_j.push_str("\"}")
+                write_http_response(400, "Bad Request", "application/json", err_j.view_of(), mut c.outbox)
+                c.want_close = true
+                .None
+            },
         }
-        if patch_ok {
-            let j = std.bytes.Bytes.with_capacity(320)
+        if patched is .Some((next_cfg, next_prefix)) {
+            s.cfg.chaos = next_cfg
+            s.cfg.match_prefix = next_prefix
+            let j = std.bytes.Bytes.with_capacity(360)
             write_state_json(s, now_ns, mut j)
             write_http_response(200, "OK", "application/json", j.view_of(), mut c.outbox)
             c.want_close = true
@@ -754,9 +770,6 @@ pub fn handle_ui_request(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, m
                 release_paused_queue(mut s, mut poll, now_ns)
             }
             return
-        } else {
-            write_http_text(400, "Bad Request", "application/json", "{\"error\":\"invalid JSON config\"}", mut c.outbox)
-            c.want_close = true
         }
     } else if head.method == "POST" && clean_path == "/api/reset-stats" {
         s.stats = Stats.new()
@@ -855,11 +868,16 @@ pub fn finish_proxy_pair_ok(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32
     close_pair(mut s, mut poll, fd, false)
 }
 
-pub fn handle_conn_event(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, readable: bool, writable: bool, dead: bool, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
+priv fn handle_conn_event(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, readable: bool, writable: bool, dead: bool, now_ns: u64) needs { std.sys.Poll, std.sys.Net, SockFfi } {
     let .Some(c) = s.conns.remove(fd) else { return }
     c.last_active_ns = now_ns
 
     if c.role == .UiSse {
+        if dead && !readable {
+            s.conns.insert(fd, move c)
+            close_single_fd(mut s, mut poll, fd, false)
+            return
+        }
         if dead || readable {
             let tmp = std.bytes.Bytes.with_capacity(256)
             match read_some(fd, mut tmp, 256) {
@@ -924,8 +942,34 @@ pub fn handle_conn_event(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, r
         if !ok {
             s.stats.errors += 1
             emit_train_event(mut s, mut poll, "error", c.req_id, c.method, c.path, c.track, 502, 0, 0, 0, 0, now_ns)
-            s.conns.insert(fd, move c)
-            close_pair(mut s, mut poll, fd, false)
+            let cfd = c.peer
+            let was_http = c.is_http
+            std.sys.Poll.deregister(mut poll, fd) ?? ()
+            close_fd(fd)
+            if was_http && cfd >= 0 {
+                if s.conns.remove(cfd) is .Some(client_c) {
+                    client_c.peer = -1
+                    client_c.delay_ms = 0
+                    client_c.slow_bps = 0
+                    client_c.release_ns = now_ns
+                    client_c.outbox.clear()
+                    write_http_text(502, "Bad Gateway", "text/plain; charset=utf-8", "switchyard: upstream unreachable\n", mut client_c.outbox)
+                    client_c.want_close = true
+                    let (cok, _) = flush_conn(mut poll, cfd, mut client_c, now_ns)
+                    if cok {
+                        s.conns.insert(cfd, move client_c)
+                    } else {
+                        std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                        close_fd(cfd)
+                    }
+                    return
+                }
+            }
+            if cfd >= 0 {
+                let _ = s.conns.remove(cfd)
+                std.sys.Poll.deregister(mut poll, cfd) ?? ()
+                close_fd(cfd)
+            }
             return
         }
         c.connecting = false
@@ -933,6 +977,19 @@ pub fn handle_conn_event(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, r
         if c.role == .ProxyClient && c.phase == .DropDrain {
             finalize_client_drop(mut s, mut poll, fd, c, now_ns)
             return
+        }
+        // If upstream closed right after pushing a large body, keep the pair alive until client drains its outbox.
+        if c.role == .ProxyUpstream && c.peer >= 0 {
+            let peer_has_out = match s.conns.get_view(c.peer) {
+                .Some(peer) => peer.outbox.len() > 0,
+                .None => false,
+            }
+            if peer_has_out {
+                c.closed_in = true
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                s.conns.insert(fd, move c)
+                return
+            }
         }
         if c.peer >= 0 && c.tx_bytes > 0 {
             finish_proxy_pair_ok(mut s, mut poll, fd, move c, now_ns)
@@ -1002,8 +1059,8 @@ pub fn handle_conn_event(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, r
     let alive = true
     let finish_now = false
     if readable && !c.connecting {
-        let tmp = std.bytes.Bytes.with_capacity(8192)
-        match read_some(fd, mut tmp, 8192) {
+        let tmp = std.bytes.Bytes.with_capacity(32768)
+        match read_some(fd, mut tmp, 32768) {
             .Moved(n) => {
                 c.rx_bytes += n
                 if c.role == .ProxyUpstream && !c.status_emitted {
@@ -1060,7 +1117,14 @@ pub fn handle_conn_event(mut s: ProxyState, mut poll: std.sys.Poller, fd: i32, r
                     }
                     let peer_done = peer.closed_in && peer.outbox.len() == 0
                     let resp_done = c.role == .ProxyUpstream && peer.outbox.len() == 0
+                    let keep_draining = c.role == .ProxyUpstream && peer.outbox.len() > 0
                     s.conns.insert(peer_fd, move peer)
+                    if keep_draining {
+                        // Stop polling the EOF upstream socket while client finishes draining large/slow body.
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
+                        s.conns.insert(fd, move c)
+                        return
+                    }
                     if (c.outbox.len() == 0 && peer_done) || resp_done {
                         finish_now = true
                         alive = false
@@ -1232,7 +1296,7 @@ pub fn run_server(move cfg: AppConfig) -> u8 needs { std.sys.Stdio, std.sys.Poll
         if s.cfg.ui_enabled {
             std.sys.Stdio.write_out("  ui/api:   http://${s.cfg.ui.text()}/  (demo: ?demo=1)\n") ?? ()
         }
-        std.sys.Stdio.write_out("  chaos:    latency=${s.cfg.chaos.latency_ms}ms jitter=${s.cfg.chaos.jitter_ms}ms drop=${s.cfg.chaos.drop_pct}% reset=${s.cfg.chaos.reset_pct}% slow=${s.cfg.chaos.slow_bps}B/s paused=${s.cfg.chaos.paused}\n") ?? ()
+        std.sys.Stdio.write_out("  chaos:    latency=${s.cfg.chaos.latency_ms}ms jitter=${s.cfg.chaos.jitter_ms}ms drop=${s.cfg.chaos.drop_pct}% reset=${s.cfg.chaos.reset_pct}% slow=${s.cfg.chaos.slow_bps}B/s match='${s.cfg.match_prefix}' paused=${s.cfg.chaos.paused}\n") ?? ()
         std.sys.Stdio.write_out("  warning:  pre-alpha dev tool; loopback HTTP/TCP only (no TLS)\n") ?? ()
 
         let ready = Vec.with_capacity(std.sys.POLL_BATCH)

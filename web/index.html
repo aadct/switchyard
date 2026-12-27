@@ -253,14 +253,45 @@
   .tape {
     font-family: var(--mono); font-size: 11px; line-height: 1.45;
     background: #0a0f15; border: 1px solid #1c2633; border-radius: 9px;
-    padding: 8px; height: 220px; overflow-y: auto;
+    padding: 8px; height: 176px; overflow-y: auto;
     display: flex; flex-direction: column; gap: 3px;
   }
   .tape-row {
     display: grid; grid-template-columns: 44px 52px 1fr auto; gap: 6px;
     padding: 3px 5px; border-radius: 5px; align-items: center;
     background: rgba(255,255,255,0.015);
+    cursor: pointer; border: 1px solid transparent;
   }
+  .tape-row:hover { background: rgba(255,255,255,0.05); }
+  .tape-row.selected { background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); }
+  .tape-detail {
+    display: none; flex-direction: column; gap: 5px;
+    background: #0d141d; border: 1px solid #263547; border-radius: 8px;
+    padding: 7px 9px; font-family: var(--mono); font-size: 11px; color: var(--text);
+  }
+  .tape-detail.show { display: flex; }
+  .tape-detail-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .tape-detail-cmd { color: #93c5fd; word-break: break-all; font-size: 10.5px; }
+  .match-bar {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    background: #0e141d; border: 1px solid #1e2a38;
+    border-radius: 10px; padding: 8px 10px;
+  }
+  .match-input {
+    flex: 1 1 140px; min-width: 110px;
+    background: #0a0f15; color: var(--text);
+    border: 1px solid #2a394c; border-radius: 7px;
+    padding: 5px 8px; font-family: var(--mono); font-size: 12px;
+    outline: none;
+  }
+  .match-input:focus { border-color: var(--slow); }
+  .chip {
+    appearance: none; border: 1px solid #253244; background: #141d28;
+    color: var(--muted); font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 4px 8px; border-radius: 999px; cursor: pointer;
+  }
+  .chip:hover { color: var(--text); border-color: #3b4f69; }
+  .chip.active { color: var(--ok); border-color: rgba(52,211,153,0.55); background: var(--ok-dim); }
   .tape-id { color: #64748b; }
   .tape-tag {
     font-size: 10px; font-weight: 700; text-align: center;
@@ -343,6 +374,15 @@
         <button class="btn" data-preset="storm" type="button">Storm</button>
       </div>
     </div>
+    <div class="match-bar">
+      <span class="lever-label" style="font-size:11px;color:var(--muted);font-family:var(--mono);text-transform:uppercase;letter-spacing:0.05em;">Route Rule</span>
+      <input id="inMatchPrefix" class="match-input" type="text" placeholder="All paths (or /api)" autocomplete="off" spellcheck="false">
+      <button class="chip" data-match="" type="button">All</button>
+      <button class="chip" data-match="/api" type="button">/api</button>
+      <button class="chip" data-match="/checkout" type="button">/checkout</button>
+      <button class="chip" data-match="/auth" type="button">/auth</button>
+      <span id="matchHint" class="lever-hint" style="width:100%;">Non-matching paths (e.g. /health) bypass chaos on Express Mainline</span>
+    </div>
     <div class="sliders">
       <label class="lever">
         <div class="lever-top">
@@ -403,9 +443,16 @@
   <div class="panel">
     <div class="panel-head">
       <span class="panel-title">Interlocking Tape</span>
-      <span id="tapeStatus" class="lever-hint">0 events</span>
+      <span id="tapeStatus" class="lever-hint">0 events · click row to replay</span>
     </div>
     <div id="tape" class="tape" aria-live="polite"></div>
+    <div id="tapeDetail" class="tape-detail">
+      <div class="tape-detail-top">
+        <span id="tapeDetailMeta"></span>
+        <button id="btnCopyReplay" class="btn" type="button" style="padding:3px 7px;font-size:10.5px;">Copy curl</button>
+      </div>
+      <div id="tapeDetailCmd" class="tape-detail-cmd"></div>
+    </div>
   </div>
 </section>
 
@@ -549,14 +596,15 @@
   };
 
   const DEMO_ROUTES = [
+    ['GET', '/health', 120],
+    ['GET', '/health', 120],
     ['GET', '/api/orders', 1420],
     ['POST', '/auth/token', 480],
-    ['GET', '/search?q=switch', 2600],
-    ['PUT', '/cart/items', 910],
-    ['GET', '/health', 120],
-    ['DELETE', '/sessions/9f', 220],
-    ['GET', '/metrics', 3100],
-    ['PATCH', '/profile', 640],
+    ['GET', '/api/search?q=switch', 2600],
+    ['PUT', '/api/cart', 910],
+    ['DELETE', '/api/sessions/9f', 220],
+    ['GET', '/api/metrics', 3100],
+    ['POST', '/checkout/pay', 640],
   ];
 
   // ---- App state ----
@@ -567,13 +615,14 @@
     mode: forceDemo ? 'demo' : 'connecting',
     listen: '127.0.0.1:8080',
     upstream: '127.0.0.1:9000',
-    cfg: { latency_ms: 0, jitter_ms: 0, drop_pct: 0, reset_pct: 0, slow_bps: 0, paused: false },
+    cfg: { latency_ms: 0, jitter_ms: 0, drop_pct: 0, reset_pct: 0, slow_bps: 0, paused: false, match_prefix: '' },
     stats: { total: 0, ok: 0, delayed: 0, slowed: 0, dropped: 0, reset: 0, errors: 0, active: 0, queued: 0 },
     samplesMs: [],
     trains: new Map(),
     particles: [],
     ringEffects: [],
     tape: [],
+    selectedTapeId: null,
     nextDemoId: 1,
     autoDemo: true,
     demoTimer: 0,
@@ -617,8 +666,14 @@
   const slSlow = $('slSlow');
   const slDrop = $('slDrop');
   const slReset = $('slReset');
+  const inMatchPrefix = $('inMatchPrefix');
+  const matchHint = $('matchHint');
   const tapeEl = $('tape');
   const tapeStatus = $('tapeStatus');
+  const tapeDetail = $('tapeDetail');
+  const tapeDetailMeta = $('tapeDetailMeta');
+  const tapeDetailCmd = $('tapeDetailCmd');
+  const btnCopyReplay = $('btnCopyReplay');
 
   function setBadge(mode) {
     state.mode = mode;
@@ -660,6 +715,14 @@
     $('valReset').textContent = `${c.reset_pct}%`;
     btnPause.textContent = c.paused ? 'Resume' : 'Pause';
     btnPause.className = c.paused ? 'btn active-pause' : 'btn';
+    const mp = c.match_prefix || '';
+    if (document.activeElement !== inMatchPrefix) inMatchPrefix.value = mp;
+    document.querySelectorAll('[data-match]').forEach(ch => {
+      ch.className = ch.dataset.match === mp ? 'chip active' : 'chip';
+    });
+    matchHint.textContent = mp
+      ? `Chaos applies only to paths starting with "${mp}" · others ride Express Mainline`
+      : 'All paths match · set a prefix (e.g. /api) to spare /health';
   }
 
   function p95(arr) {
@@ -682,13 +745,34 @@
     $('stP95').textContent = p95(state.samplesMs);
   }
 
-  function pushTape(ev) {
-    state.tape.unshift(ev);
-    if (state.tape.length > 40) state.tape.length = 40;
+  function buildReplayCurl(r) {
+    const m = (r.method && r.method !== 'TCP') ? r.method : 'GET';
+    const flag = m === 'GET' ? '' : `-X ${m} `;
+    const p = (r.path && r.path.startsWith('/')) ? r.path : '/';
+    return `curl -i ${flag}http://${state.listen}${p}`;
+  }
+
+  function renderTapeDetail() {
+    const r = state.tape.find(x => x.id === state.selectedTapeId);
+    if (!r) {
+      tapeDetail.className = 'tape-detail';
+      return;
+    }
+    tapeDetail.className = 'tape-detail show';
+    tapeDetailMeta.textContent = `#${r.id} · ${(r.track || 'normal').toUpperCase()} · ${r.meta || ''}`;
+    tapeDetailCmd.textContent = buildReplayCurl(r);
+  }
+
+  function renderTape() {
     const frag = document.createDocumentFragment();
     for (const r of state.tape) {
       const row = document.createElement('div');
-      row.className = 'tape-row';
+      row.className = r.id === state.selectedTapeId ? 'tape-row selected' : 'tape-row';
+      row.addEventListener('click', () => {
+        state.selectedTapeId = state.selectedTapeId === r.id ? null : r.id;
+        renderTape();
+        renderTapeDetail();
+      });
       const id = document.createElement('span');
       id.className = 'tape-id';
       id.textContent = `#${r.id}`;
@@ -706,7 +790,14 @@
       frag.appendChild(row);
     }
     tapeEl.replaceChildren(frag);
-    tapeStatus.textContent = `${state.tape.length} recent`;
+    tapeStatus.textContent = `${state.tape.length} recent · click row to replay`;
+    renderTapeDetail();
+  }
+
+  function pushTape(ev) {
+    state.tape.unshift(ev);
+    if (state.tape.length > 40) state.tape.length = 40;
+    renderTape();
   }
 
   // ---- Particles & visual FX ----
@@ -873,23 +964,27 @@
     state.stats.total++;
     const roll = Math.random() * 100;
     const c = state.cfg;
+    const path = pick[1];
+    const matches = !c.match_prefix || path.startsWith(c.match_prefix);
     let track = 'normal', delayMs = 0, slowBps = 0;
-    if (c.reset_pct > 0 && roll < c.reset_pct) {
-      track = 'reset';
-    } else if (c.drop_pct > 0 && roll < c.reset_pct + c.drop_pct) {
-      track = 'drop';
-    } else {
-      const jit = c.jitter_ms > 0 ? Math.round((Math.random() * 2 - 1) * c.jitter_ms) : 0;
-      delayMs = Math.max(0, c.latency_ms + jit);
-      if (c.slow_bps > 0) {
-        track = 'slow';
-        slowBps = c.slow_bps;
-      } else if (delayMs > 0) {
-        track = 'latency';
+    if (matches) {
+      if (c.reset_pct > 0 && roll < c.reset_pct) {
+        track = 'reset';
+      } else if (c.drop_pct > 0 && roll < c.reset_pct + c.drop_pct) {
+        track = 'drop';
+      } else {
+        const jit = c.jitter_ms > 0 ? Math.round((Math.random() * 2 - 1) * c.jitter_ms) : 0;
+        delayMs = Math.max(0, c.latency_ms + jit);
+        if (c.slow_bps > 0) {
+          track = 'slow';
+          slowBps = c.slow_bps;
+        } else if (delayMs > 0) {
+          track = 'latency';
+        }
       }
     }
     const t = createTrain({
-      id, method: pick[0], path: pick[1], bytes: pick[2],
+      id, method: pick[0], path, bytes: pick[2],
       track, delay_ms: delayMs, slow_bps: slowBps, status: 200,
     }, true);
     t.phase = c.paused ? 'queued' : 'entry';
@@ -918,7 +1013,7 @@
       storm: { latency_ms: 600, jitter_ms: 300, drop_pct: 30, reset_pct: 35, slow_bps: 180, paused: false },
     };
     if (!presets[name]) return;
-    state.cfg = { ...presets[name] };
+    state.cfg = { ...presets[name], match_prefix: state.cfg.match_prefix || '' };
     renderControls();
     pushConfigLive();
     if (state.mode === 'demo' && name !== 'clear') {
@@ -975,6 +1070,31 @@
     b.addEventListener('click', () => applyPreset(b.dataset.preset));
   });
 
+  function applyMatchPrefix(val) {
+    const clean = (val || '').trim();
+    if (clean && !clean.startsWith('/')) {
+      matchHint.textContent = 'Prefix must be empty or start with /';
+      return;
+    }
+    state.cfg.match_prefix = clean;
+    renderControls();
+    pushConfigLive();
+  }
+  document.querySelectorAll('[data-match]').forEach(ch => {
+    ch.addEventListener('click', () => applyMatchPrefix(ch.dataset.match));
+  });
+  inMatchPrefix.addEventListener('change', () => applyMatchPrefix(inMatchPrefix.value));
+  inMatchPrefix.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { applyMatchPrefix(inMatchPrefix.value); inMatchPrefix.blur(); }
+  });
+
+  btnCopyReplay.addEventListener('click', () => {
+    const txt = tapeDetailCmd.textContent;
+    if (navigator.clipboard && txt) navigator.clipboard.writeText(txt).catch(() => {});
+    btnCopyReplay.textContent = 'Copied!';
+    setTimeout(() => { btnCopyReplay.textContent = 'Copy curl'; }, 1000);
+  });
+
   btnPause.addEventListener('click', () => {
     state.cfg.paused = !state.cfg.paused;
     renderControls();
@@ -1010,8 +1130,10 @@
     state.stats = { total: 0, ok: 0, delayed: 0, slowed: 0, dropped: 0, reset: 0, errors: 0, active: 0, queued: 0 };
     state.samplesMs = [];
     state.tape = [];
+    state.selectedTapeId = null;
     tapeEl.replaceChildren();
-    tapeStatus.textContent = '0 events';
+    tapeDetail.className = 'tape-detail';
+    tapeStatus.textContent = '0 events · click row to replay';
     renderStats();
     if (state.mode === 'live') {
       fetch('/api/reset-stats', { method: 'POST' }).catch(() => {});
@@ -1505,9 +1627,9 @@
     drawBufferStop(612, 504, '#94a3b8', 'DROP / FIN');
 
     // Track info badges
-    drawTrackBadge(550, 118, `LATENCY LOOP`, state.cfg.latency_ms > 0 ? `+${state.cfg.latency_ms}ms ±${state.cfg.jitter_ms}ms` : 'tap to toggle 500ms', '#f59e0b', latActive);
+    drawTrackBadge(558, 198, `LATENCY LOOP`, state.cfg.latency_ms > 0 ? `+${state.cfg.latency_ms}ms ±${state.cfg.jitter_ms}ms` : 'tap to toggle 500ms', '#f59e0b', latActive);
     drawTrackBadge(550, 456, `SLOW FREIGHT`, state.cfg.slow_bps > 0 ? `${state.cfg.slow_bps} B/s drip` : 'tap to toggle 240 B/s', '#38bdf8', slowActive);
-    drawTrackBadge(548, 248, 'EXPRESS MAINLINE', 'pass-through · low latency', '#34d399', !latActive && !slowActive);
+    drawTrackBadge(548, 248, 'EXPRESS MAINLINE', state.cfg.match_prefix ? `bypass != ${state.cfg.match_prefix}` : 'pass-through · low latency', '#34d399', !latActive && !slowActive || !!state.cfg.match_prefix);
 
     // Client entrance & Queue yard canopy
     ctx.fillStyle = '#111a26';
@@ -1616,20 +1738,20 @@
   }
 
   // Seed a lively initial showcase scene for standalone demo mode (works on first frame too!)
-  function seedDemoScene(presetName) {
+  function seedDemoScene(presetName, matchPref) {
     if (presetName) {
       applyPreset(presetName);
     } else {
-      state.cfg = { latency_ms: 480, jitter_ms: 80, slow_bps: 240, drop_pct: 15, reset_pct: 15, paused: false };
+      state.cfg = { latency_ms: 480, jitter_ms: 80, slow_bps: 240, drop_pct: 15, reset_pct: 15, paused: false, match_prefix: matchPref != null ? matchPref : '/api' };
       renderControls();
     }
     const items = [
-      { id: state.nextDemoId++, method: 'GET', path: '/api/orders', bytes: 1420, track: 'normal', phase: 'track', frac: 0.58, status: 200 },
-      { id: state.nextDemoId++, method: 'POST', path: '/auth/token', bytes: 980, track: 'latency', phase: 'hold', frac: 0.44, delay_ms: 480, holdRemainingMs: 310, status: 200 },
-      { id: state.nextDemoId++, method: 'GET', path: '/metrics', bytes: 2400, track: 'slow', phase: 'track', frac: 0.46, slow_bps: 240, status: 200 },
-      { id: state.nextDemoId++, method: 'DELETE', path: '/sessions/9f', bytes: 320, track: 'drop', phase: 'track', frac: 0.54, fadeOut: true, status: 0 },
-      { id: state.nextDemoId++, method: 'PUT', path: '/cart/items', bytes: 640, track: 'reset', phase: 'track', frac: 0.50, derailed: true, status: 0 },
-      { id: state.nextDemoId++, method: 'GET', path: '/health', bytes: 220, track: 'normal', phase: 'entry', frac: 0.42, status: 200 },
+      { id: state.nextDemoId++, method: 'GET', path: '/health', bytes: 220, track: 'normal', phase: 'track', frac: 0.62, status: 200 },
+      { id: state.nextDemoId++, method: 'POST', path: '/api/orders', bytes: 980, track: 'latency', phase: 'hold', frac: 0.44, delay_ms: 480, holdRemainingMs: 310, status: 200 },
+      { id: state.nextDemoId++, method: 'GET', path: '/api/metrics', bytes: 2400, track: 'slow', phase: 'track', frac: 0.46, slow_bps: 240, status: 200 },
+      { id: state.nextDemoId++, method: 'DELETE', path: '/api/sessions/9f', bytes: 320, track: 'drop', phase: 'track', frac: 0.54, fadeOut: true, status: 0 },
+      { id: state.nextDemoId++, method: 'PUT', path: '/api/cart', bytes: 640, track: 'reset', phase: 'track', frac: 0.50, derailed: true, status: 0 },
+      { id: state.nextDemoId++, method: 'GET', path: '/health', bytes: 180, track: 'normal', phase: 'entry', frac: 0.42, status: 200 },
     ];
     state.stats.total = 14;
     state.stats.ok = 4;
@@ -1637,7 +1759,7 @@
     state.stats.slowed = 2;
     state.stats.dropped = 2;
     state.stats.reset = 2;
-    state.samplesMs = [18, 22, 24, 31, 488, 512, 1140];
+    state.samplesMs = [1, 2, 18, 24, 488, 512, 1140];
     for (const it of items) {
       const t = createTrain(it, true);
       t.phase = it.phase;
@@ -1653,10 +1775,14 @@
     const rstPt = pointAt(POLY.reset, POLY.reset.total * 0.72);
     spawnSparks(rstPt.x, rstPt.y, '#f43f5e', 18);
     throwSwitch('latency');
-    pushTape({ id: 10, method: 'GET', path: '/api/orders', track: 'normal', label: '200', meta: '24ms · 1420B' });
-    pushTape({ id: 11, method: 'POST', path: '/auth/token', track: 'latency', label: 'latency', meta: '512ms · 480B' });
-    pushTape({ id: 12, method: 'DELETE', path: '/sessions/9f', track: 'drop', label: 'DROP', meta: 'silent FIN' });
-    pushTape({ id: 13, method: 'PUT', path: '/cart/items', track: 'reset', label: 'RST', meta: 'TCP RST · SO_LINGER' });
+    state.tape = [
+      { id: 13, method: 'PUT', path: '/api/cart', track: 'reset', label: 'RST', meta: 'TCP RST · SO_LINGER' },
+      { id: 12, method: 'DELETE', path: '/api/sessions/9f', track: 'drop', label: 'DROP', meta: 'silent FIN' },
+      { id: 11, method: 'POST', path: '/api/orders', track: 'latency', label: 'latency', meta: '512ms · 980B' },
+      { id: 10, method: 'GET', path: '/health', track: 'normal', label: '200', meta: '1ms · 220B' },
+    ];
+    state.selectedTapeId = 11;
+    renderTape();
     renderStats();
   }
 
@@ -1666,7 +1792,8 @@
   if (forceDemo) {
     setBadge('demo');
     const urlPreset = params.get('preset');
-    seedDemoScene(urlPreset || null);
+    const urlMatch = params.get('match');
+    seedDemoScene(urlPreset || null, urlMatch);
   } else {
     connectLive();
   }

@@ -33,12 +33,12 @@ pub fn find_bytes_from(hay: [u8], from: u64, needle: str) -> Option<u64> {
     let i = from
     while i < limit {
         if hay[i] == first {
-            let ok = true
-            for j in 1..nlen {
+            let ok = for j in 1..nlen {
                 if hay[i + j] != needle.byte(j) {
-                    ok = false
-                    break
+                    break false
                 }
+            } else {
+                true
             }
             if ok {
                 return .Some(i)
@@ -266,27 +266,60 @@ pub fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
-pub fn apply_config_json(mut cfg: ChaosConfig, body: [u8]) fails { std.json.Bad } {
-    let cur = std.json.Cursor.new(body)
-    if cur.opt_field("latency_ms")? is .Some(v) {
-        cfg.latency_ms = v.as_u64()?
+pub fn apply_config_patch(cfg: ChaosConfig, match_prefix: str, body: [u8]) -> (ChaosConfig, str) fails { ArgError } {
+    if body.len() == 0 {
+        fail ArgError { message: "empty JSON body" }
     }
-    if cur.opt_field("jitter_ms")? is .Some(v) {
-        cfg.jitter_ms = v.as_u64()?
+    let next_cfg = cfg
+    let next_prefix = match_prefix.clone()
+    let parsed_ok = try {
+        let cur = std.json.Cursor.new(body)
+        if cur.kind()? != .Object {
+            fail ArgError { message: "JSON body must be an object" }
+        }
+        // Verify full object syntax and no trailing garbage.
+        let end_cur = cur
+        end_cur.skip_value()?
+        let end_pos = end_cur.offset()
+        let p = end_pos
+        while p < body.len() {
+            let ch = body[p]
+            if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+                fail ArgError { message: "trailing garbage after JSON object" }
+            }
+            p += 1
+        }
+        if cur.opt_field("latency_ms")? is .Some(v) {
+            next_cfg.latency_ms = v.as_u64()?
+        }
+        if cur.opt_field("jitter_ms")? is .Some(v) {
+            next_cfg.jitter_ms = v.as_u64()?
+        }
+        if cur.opt_field("drop_pct")? is .Some(v) {
+            next_cfg.drop_pct = v.as_u64()?
+        }
+        if cur.opt_field("reset_pct")? is .Some(v) {
+            next_cfg.reset_pct = v.as_u64()?
+        }
+        if cur.opt_field("slow_bps")? is .Some(v) {
+            next_cfg.slow_bps = v.as_u64()?
+        }
+        if cur.opt_field("paused")? is .Some(v) {
+            next_cfg.paused = v.as_bool()?
+        }
+        if cur.opt_field("match_prefix")? is .Some(v) {
+            next_prefix = validate_match_prefix(v.as_str()?)?
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+        ArgError { message } => fail ArgError { message: message },
     }
-    if cur.opt_field("drop_pct")? is .Some(v) {
-        cfg.drop_pct = v.as_u64()?
+    if !parsed_ok {
+        fail ArgError { message: "invalid JSON config" }
     }
-    if cur.opt_field("reset_pct")? is .Some(v) {
-        cfg.reset_pct = v.as_u64()?
-    }
-    if cur.opt_field("slow_bps")? is .Some(v) {
-        cfg.slow_bps = v.as_u64()?
-    }
-    if cur.opt_field("paused")? is .Some(v) {
-        cfg.paused = v.as_bool()?
-    }
-    clamp_config(mut cfg)
+    clamp_config(mut next_cfg)
+    (next_cfg, next_prefix)
 }
 
 pub fn write_http_response(status: u16, reason: str, content_type: str, body: [u8], mut out: std.bytes.Bytes) {
@@ -356,16 +389,35 @@ test "parse_response_status parses HTTP status" {
     assert parse_response_status(b.view_of()) == 201
 }
 
-test "apply_config_json patches and clamps values" {
-    let cfg = ChaosConfig {}
+test "apply_config_patch patches atomically and rejects invalid input" {
+    let cfg = ChaosConfig { latency_ms: 100 }
     let b = std.bytes.Bytes.new()
-    b.push_str("{\"latency_ms\":500,\"drop_pct\":120,\"reset_pct\":15,\"slow_bps\":250,\"paused\":true}")
-    apply_config_json(mut cfg, b.view_of())?
-    assert cfg.latency_ms == 500
-    assert cfg.drop_pct == 100
-    assert cfg.reset_pct == 15
-    assert cfg.slow_bps == 250
-    assert cfg.paused
+    b.push_str("{\"latency_ms\":500,\"drop_pct\":120,\"reset_pct\":15,\"slow_bps\":250,\"paused\":true,\"match_prefix\":\"/api\"}")
+    let (next, pref) = apply_config_patch(cfg, "", b.view_of())?
+    assert next.latency_ms == 500
+    assert next.drop_pct == 100
+    assert next.reset_pct == 15
+    assert next.slow_bps == 250
+    assert next.paused
+    assert pref == "/api"
+
+    // Partial bad JSON must fail without mutating original cfg
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("{\"latency_ms\":999,\"drop_pct\":\"oops\"}")
+    let rej1 = try { let _ = apply_config_patch(cfg, "", bad.view_of())?; false } catch { ArgError { .. } => true }
+    assert rej1
+    assert cfg.latency_ms == 100
+
+    // Non-object & trailing garbage rejected
+    let arr = std.bytes.Bytes.new()
+    arr.push_str("[1,2,3]")
+    let rej2 = try { let _ = apply_config_patch(cfg, "", arr.view_of())?; false } catch { ArgError { .. } => true }
+    assert rej2
+
+    let trail = std.bytes.Bytes.new()
+    trail.push_str("{\"latency_ms\":50} junk")
+    let rej3 = try { let _ = apply_config_patch(cfg, "", trail.view_of())?; false } catch { ArgError { .. } => true }
+    assert rej3
 }
 
 test "push_json_escaped neutralizes quotes and newlines" {

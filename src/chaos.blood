@@ -86,6 +86,23 @@ pub fn compute_delay_ms(mut rng: Rng, base_ms: u64, jitter_ms: u64) -> u64 {
     }
 }
 
+pub fn path_matches_rule(path: str, match_prefix: str) -> bool {
+    if match_prefix.is_empty() {
+        true
+    } else {
+        path.starts_with(match_prefix)
+    }
+}
+
+/// Applies chaos rules only when `match_prefix` is empty or matches `path`.
+/// Non-matching paths (e.g. `/health`) stay on the Express Mainline.
+pub fn plan_route_for_path(mut rng: Rng, cfg: ChaosConfig, path: str, match_prefix: str) -> RoutePlan {
+    if !path_matches_rule(path, match_prefix) {
+        return RoutePlan { track: .Normal, delay_ms: 0, slow_bps: 0 }
+    }
+    plan_route(mut rng, cfg)
+}
+
 /// Computes maximum bytes allowed to send given elapsed nanoseconds and target bytes/sec.
 /// Always allows at least 1 byte once enough time passes so slow drips make forward progress.
 pub fn slow_budget_bytes(elapsed_ns: u64, already_sent: u64, slow_bps: u64) -> u64 {
@@ -96,13 +113,14 @@ pub fn slow_budget_bytes(elapsed_ns: u64, already_sent: u64, slow_bps: u64) -> u
     let secs = elapsed_ns / 1000000000
     let rem_ns = elapsed_ns % 1000000000
     let allowed = secs * slow_bps + (rem_ns * slow_bps) / 1000000000
-    // Start with an initial 1-byte/16-byte allowance after >=1 tick? Give 1 byte at t=0.
     let target = allowed + 1
     if target <= already_sent {
         0
     } else {
         let diff = target - already_sent
-        if diff > 1024 { 1024 } else { diff }
+        let scaled_cap = slow_bps / 20
+        let cap = if scaled_cap < 1024 { 1024 } else if scaled_cap > 65536 { 65536 } else { scaled_cap }
+        if diff > cap { cap } else { diff }
     }
 }
 
@@ -145,4 +163,17 @@ test "slow_budget_bytes paces linearly without overflow" {
     assert slow_budget_bytes(500000000, 1, 100) == 50
     assert slow_budget_bytes(1000000000, 51, 100) == 50
     assert slow_budget_bytes(100000000, 200, 100) == 0
+    // High rate scales chunk cap so 200 KB/s isn't stuck at 1024 B/tick.
+    assert slow_budget_bytes(1000000000, 0, 200000) == 10000
+}
+
+test "plan_route_for_path bypasses non-matching routes" {
+    let r = Rng.new(9)
+    let cfg = ChaosConfig { reset_pct: 100, latency_ms: 500 }
+    let p_health = plan_route_for_path(mut r, cfg, "/health", "/api")
+    assert p_health.track == .Normal
+    let p_api = plan_route_for_path(mut r, cfg, "/api/orders", "/api")
+    assert p_api.track == .Reset
+    let p_all = plan_route_for_path(mut r, cfg, "/health", "")
+    assert p_all.track == .Reset
 }
