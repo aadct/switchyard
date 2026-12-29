@@ -1,5 +1,7 @@
 # Switchyard
 
+[![BloodPkg](https://bloodpkg.org/badge/aadct/switchyard.svg)](https://bloodpkg.org/pkg/aadct/switchyard/)
+
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-f59e0b)](https://aadct.github.io/switchyard/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
